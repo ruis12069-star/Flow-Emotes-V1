@@ -1,0 +1,2630 @@
+local Players = game:GetService("Players")
+local MarketplaceService = game:GetService("MarketplaceService")
+local AvatarEditorService = game:GetService("AvatarEditorService")
+local GroupService = game:GetService("GroupService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local TextService = game:GetService("TextService")
+local UserService = game:GetService("UserService")
+local SoundService = game:GetService("SoundService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Opcional: si conoces el AnimationId exacto de un emote del catálogo, pon [CatalogAssetId] = AnimationId
+local EmoteAnimationOverrides: { [number]: number } = {
+	-- Ejemplo: [3333499508] = 3333499508,
+}
+
+-- Emotes base de respaldo por si el catálogo no devuelve resultados en el entorno actual
+local FallbackEmotes = {
+	{ Name = "Saludos", AssetId = 3360686498, AnimationId = 3360686498, Price = 0 },
+	{ Name = "Estadio", AssetId = 3360689775, AnimationId = 3360689775, Price = 0 },
+	{ Name = "Aplaudir", AssetId = 3337994105, AnimationId = 3337994105, Price = 0 },
+}
+
+local CREDIT_ENTRIES = {
+	{ UserId = 12168951454, RoleText = "👑 Creador 👑", RainbowRole = true },
+	{ UserId = 12120451362, RoleText = "🎄CEO 🎄", RainbowRole = false },
+	{ UserId = 11603625110, RoleText = "🛠️ Administrador 🛠️", RainbowRole = false },
+}
+
+local TRANSITION_MUSIC_ASSET_ID = 78122678513108
+local TRANSITION_DURATION = 12
+local FADE_START_SECOND = 10
+local TRANSITION_BASE_VOLUME = 0.85
+local FALLING_EMOJIS = { "👑", "🎄", "🔥", "⭐️" }
+local INTRO_TYPEWRITER_TEXT = "FLOW EMOTES HUB"
+local INTRO_LETTER_DELAY = 0.26
+
+local CLICK_SOUND_ASSET_ID = 5852470908
+local VERIFIED_BADGE_ASSET_ID = 11478378840
+
+local DEFAULT_SIZE = UDim2.fromOffset(410, 390)
+local MIN_WIDTH = 310
+local MAX_WIDTH = 680
+local MIN_HEIGHT = 220
+local MAX_HEIGHT = 750
+local COLLAPSED_HEIGHT = 38
+local MAX_PINNED_EMOTES = 20
+local PIN_SAVE_FILE = "FlowEmotes_PinnedEmotes.json"
+local FAV_SAVE_FILE = "FlowEmotes_FavoriteEmotes.json"
+
+local MIN_EMOTE_SPEED = 0.1
+local MAX_EMOTE_SPEED = 5.0
+local DEFAULT_EMOTE_SPEED = 1.0
+
+type MenuMode = "All" | "Favorites" | "Pinned"
+
+type EmoteData = {
+	Name: string,
+	AssetId: number,
+	AnimationId: number?,
+	Price: number?,
+}
+
+type EmoteCardEntry = {
+	frame: Frame,
+	data: EmoteData,
+	name: string,
+	assetId: number,
+	originalOrder: number,
+	pinned: boolean,
+	favorite: boolean,
+	floatingActive: boolean,
+	customSpeed: number,
+	setPinnedState: (boolean) -> (),
+	setFavoriteState: (boolean) -> (),
+	setFloatingState: (boolean) -> (),
+}
+
+type CreatorInfoCached = {
+	IsGroup: boolean,
+	DisplayName: string,
+	Username: string,
+	Verified: boolean,
+	AvatarUrl: string?,
+}
+
+local currentTrack: AnimationTrack? = nil
+local currentTrackAssetId: number? = nil
+local emoteCards: { EmoteCardEntry } = {}
+local pinnedOrderList: { EmoteCardEntry } = {}
+local savedPinnedSet: { [number]: boolean } = {}
+local savedFavoriteSet: { [number]: boolean } = {}
+local userCreatorCache: { [number]: CreatorInfoCached } = {}
+local groupCreatorCache: { [number]: CreatorInfoCached } = {}
+local resolvedAnimIdCache: { [number]: number } = {}
+local floatingEmoteButtons: { [number]: ImageButton } = {}
+local nextFloatingIndex = 0
+local nextCardOrder = 1
+local isCollapsed = false
+local isAnimatingSize = false
+local isResizing = false
+local isDraggingDetailSlider = false
+local currentMenuMode: MenuMode = "All"
+local expandedHeight = DEFAULT_SIZE.Y.Offset
+local flowEmotesInitialized = false
+local isTransitionRunning = false
+
+-- false = Play visible (si caminas o saltas, el emote se quita/detiene)
+-- true = Stop visible (el emote se mantiene aunque camines o saltes)
+local stopOnMoveEnabled = false
+
+-- Sonido al hacer clic en cualquier botón del menú
+local existingSound = SoundService:FindFirstChild("FlowEmoteClickSound")
+if existingSound then
+	existingSound:Destroy()
+end
+
+local clickSound = Instance.new("Sound")
+clickSound.Name = "FlowEmoteClickSound"
+clickSound.SoundId = "rbxassetid://" .. tostring(CLICK_SOUND_ASSET_ID)
+clickSound.Volume = 0.75
+clickSound.Parent = SoundService
+
+local existingTransitionMusic = SoundService:FindFirstChild("FlowEmotesTransitionMusic")
+if existingTransitionMusic then
+	existingTransitionMusic:Destroy()
+end
+
+local transitionMusic = Instance.new("Sound")
+transitionMusic.Name = "FlowEmotesTransitionMusic"
+transitionMusic.SoundId = "rbxassetid://" .. tostring(TRANSITION_MUSIC_ASSET_ID)
+transitionMusic.Volume = TRANSITION_BASE_VOLUME
+transitionMusic.Looped = true
+transitionMusic.Parent = SoundService
+
+local function playClickSound()
+	pcall(function()
+		clickSound.TimePosition = 0
+		clickSound:Play()
+	end)
+end
+
+local function hookClickSound(button: GuiButton)
+	button.MouseButton1Click:Connect(function()
+		playClickSound()
+	end)
+end
+
+-- Helper para aplicar efecto arcoíris lujoso animado a UIStroke o TextLabel/GuiObject
+local function attachLuxuryRainbowGradient(target: Instance, speed: number?, lowBrightness: boolean?)
+	local gradient = Instance.new("UIGradient")
+	gradient.Name = "LuxuryRainbowGradient"
+	if lowBrightness then
+		gradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0.00, Color3.fromRGB(175, 32, 72)),
+			ColorSequenceKeypoint.new(0.18, Color3.fromRGB(180, 95, 25)),
+			ColorSequenceKeypoint.new(0.36, Color3.fromRGB(175, 155, 42)),
+			ColorSequenceKeypoint.new(0.54, Color3.fromRGB(28, 155, 110)),
+			ColorSequenceKeypoint.new(0.72, Color3.fromRGB(35, 118, 185)),
+			ColorSequenceKeypoint.new(0.88, Color3.fromRGB(112, 48, 180)),
+			ColorSequenceKeypoint.new(1.00, Color3.fromRGB(175, 32, 72)),
+		})
+	else
+		gradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 55, 110)),
+			ColorSequenceKeypoint.new(0.18, Color3.fromRGB(255, 155, 45)),
+			ColorSequenceKeypoint.new(0.36, Color3.fromRGB(255, 235, 85)),
+			ColorSequenceKeypoint.new(0.54, Color3.fromRGB(55, 245, 175)),
+			ColorSequenceKeypoint.new(0.72, Color3.fromRGB(65, 185, 255)),
+			ColorSequenceKeypoint.new(0.88, Color3.fromRGB(175, 85, 255)),
+			ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 55, 110)),
+		})
+	end
+	gradient.Rotation = 0
+	gradient.Parent = target
+
+	local angularSpeed = speed or 42
+	RunService.RenderStepped:Connect(function(dt: number)
+		if gradient.Parent then
+			gradient.Rotation = (gradient.Rotation + angularSpeed * dt) % 360
+		end
+	end)
+end
+
+local function attachLuxuryRainbowStroke(stroke: UIStroke, speed: number?, lowBrightness: boolean?)
+	stroke.Color = Color3.fromRGB(255, 255, 255)
+	attachLuxuryRainbowGradient(stroke, speed, lowBrightness)
+end
+
+local function parseIdArray(rawText: string?, maxCount: number?): { [number]: boolean }
+	local resultSet: { [number]: boolean } = {}
+	if typeof(rawText) ~= "string" or rawText == "" then
+		return resultSet
+	end
+
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(rawText)
+	end)
+	if not okDecode or typeof(decoded) ~= "table" then
+		return resultSet
+	end
+
+	local count = 0
+	for _, rawId in ipairs(decoded) do
+		local numericId = tonumber(rawId)
+		if numericId and numericId > 0 and not resultSet[numericId] then
+			resultSet[numericId] = true
+			count += 1
+			if maxCount and count >= maxCount then
+				break
+			end
+		end
+	end
+
+	return resultSet
+end
+
+local function loadIdSet(fileName: string, attrName: string, maxCount: number?): { [number]: boolean }
+	local hasFileApi = (typeof(isfile) == "function") and (typeof(readfile) == "function")
+	if hasFileApi then
+		local okExists, exists = pcall(isfile, fileName)
+		if okExists and exists then
+			local okRead, rawContent = pcall(readfile, fileName)
+			if okRead and typeof(rawContent) == "string" then
+				return parseIdArray(rawContent, maxCount)
+			end
+		end
+	end
+
+	local attrJson = player:GetAttribute(attrName)
+	if typeof(attrJson) == "string" then
+		return parseIdArray(attrJson, maxCount)
+	end
+
+	return {}
+end
+
+local function writeJsonStorage(fileName: string, attrName: string, idArray: { number })
+	local okEncode, encoded = pcall(function()
+		return HttpService:JSONEncode(idArray)
+	end)
+	if not okEncode or typeof(encoded) ~= "string" then
+		return
+	end
+
+	pcall(function()
+		player:SetAttribute(attrName, encoded)
+	end)
+
+	if typeof(writefile) == "function" then
+		pcall(writefile, fileName, encoded)
+	end
+end
+
+-- Guarda estrictamente los emotes anclados activos ahora mismo
+local function persistPinnedIds()
+	local idsToSave: { number } = {}
+	local seen: { [number]: boolean } = {}
+
+	for _, entry in ipairs(pinnedOrderList) do
+		if entry.pinned and not seen[entry.assetId] then
+			seen[entry.assetId] = true
+			table.insert(idsToSave, entry.assetId)
+			if #idsToSave >= MAX_PINNED_EMOTES then
+				break
+			end
+		end
+	end
+
+	savedPinnedSet = seen
+	writeJsonStorage(PIN_SAVE_FILE, "FlowEmotes_SavedPins", idsToSave)
+end
+
+-- Guarda estrictamente los emotes favoritos activos ahora mismo
+local function persistFavoriteIds()
+	local idsToSave: { number } = {}
+	local seen: { [number]: boolean } = {}
+
+	for _, entry in ipairs(emoteCards) do
+		if entry.favorite and not seen[entry.assetId] then
+			seen[entry.assetId] = true
+			table.insert(idsToSave, entry.assetId)
+		end
+	end
+
+	savedFavoriteSet = seen
+	writeJsonStorage(FAV_SAVE_FILE, "FlowEmotes_SavedFavorites", idsToSave)
+end
+
+savedPinnedSet = loadIdSet(PIN_SAVE_FILE, "FlowEmotes_SavedPins", MAX_PINNED_EMOTES)
+savedFavoriteSet = loadIdSet(FAV_SAVE_FILE, "FlowEmotes_SavedFavorites", nil)
+
+-- Limpiar interfaces previas si se vuelve a ejecutar
+local existing = playerGui:FindFirstChild("FlowEmotes")
+if existing then
+	existing:Destroy()
+end
+local existingDetail = playerGui:FindFirstChild("FlowEmotes_DetailOverlay")
+if existingDetail then
+	existingDetail:Destroy()
+end
+local existingCredits = playerGui:FindFirstChild("FlowEmotes_CreditsOverlay")
+if existingCredits then
+	existingCredits:Destroy()
+end
+local existingIntro = playerGui:FindFirstChild("FlowEmotes_IntroTransition")
+if existingIntro then
+	existingIntro:Destroy()
+end
+local existingFloatingEmotesGui = playerGui:FindFirstChild("FlowEmotes_FloatingEmoteButtons")
+if existingFloatingEmotesGui then
+	existingFloatingEmotesGui:Destroy()
+end
+
+-- Crear ScreenGui principal (oculto hasta terminar la transición)
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FlowEmotes"
+screenGui.ResetOnSpawn = false
+screenGui.Enabled = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+-- Contenedor dedicado a botones flotantes rectangulares de emotes
+local floatingEmotesGui = Instance.new("ScreenGui")
+floatingEmotesGui.Name = "FlowEmotes_FloatingEmoteButtons"
+floatingEmotesGui.ResetOnSpawn = false
+floatingEmotesGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+floatingEmotesGui.Parent = playerGui
+
+-- Botón flotante "F" negro translúcido con borde arcoíris lujoso
+local openButton = Instance.new("TextButton")
+openButton.Name = "FloatingFButton"
+openButton.Size = UDim2.fromOffset(46, 46)
+openButton.Position = UDim2.new(0, 18, 0.5, -23)
+openButton.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+openButton.BackgroundTransparency = 0.28
+openButton.Text = "F"
+openButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+openButton.TextSize = 20
+openButton.Font = Enum.Font.GothamBold
+openButton.Active = true
+openButton.Draggable = true
+openButton.Visible = false
+openButton.Parent = screenGui
+hookClickSound(openButton)
+
+local openCorner = Instance.new("UICorner")
+openCorner.CornerRadius = UDim.new(0, 10)
+openCorner.Parent = openButton
+
+local openStroke = Instance.new("UIStroke")
+openStroke.Thickness = 2
+openStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+openStroke.Parent = openButton
+attachLuxuryRainbowStroke(openStroke, 55)
+
+-- Ventana principal negra translúcida con borde arcoíris lujoso
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = DEFAULT_SIZE
+mainFrame.Position = UDim2.new(0.5, -205, 0.5, -195)
+mainFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+mainFrame.BackgroundTransparency = 0.28
+mainFrame.BorderSizePixel = 0
+mainFrame.ClipsDescendants = true
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 12)
+mainCorner.Parent = mainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Thickness = 2.2
+mainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+mainStroke.Parent = mainFrame
+attachLuxuryRainbowStroke(mainStroke, 42)
+
+-- Barra superior negra translúcida
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 38)
+topBar.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+topBar.BackgroundTransparency = 0.25
+topBar.BorderSizePixel = 0
+topBar.Parent = mainFrame
+
+local topCorner = Instance.new("UICorner")
+topCorner.CornerRadius = UDim.new(0, 12)
+topCorner.Parent = topBar
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -296, 0, 18)
+titleLabel.Position = UDim2.fromOffset(10, 3)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Flow Emotes"
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.TextSize = 13
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+titleLabel.Parent = topBar
+
+local versionLabel = Instance.new("TextLabel")
+versionLabel.Name = "VersionLabel"
+versionLabel.Size = UDim2.new(1, -296, 0, 14)
+versionLabel.Position = UDim2.fromOffset(10, 20)
+versionLabel.BackgroundTransparency = 1
+versionLabel.Text = "v1.7"
+versionLabel.TextColor3 = Color3.fromRGB(175, 175, 185)
+versionLabel.TextSize = 10
+versionLabel.Font = Enum.Font.GothamSemibold
+versionLabel.TextXAlignment = Enum.TextXAlignment.Left
+versionLabel.TextTruncate = Enum.TextTruncate.AtEnd
+versionLabel.Parent = topBar
+
+local closeButton = Instance.new("TextButton")
+closeButton.Name = "CloseButton"
+closeButton.Size = UDim2.fromOffset(26, 26)
+closeButton.Position = UDim2.new(1, -34, 0.5, -13)
+closeButton.BackgroundColor3 = Color3.fromRGB(185, 24, 36)
+closeButton.BackgroundTransparency = 0.15
+closeButton.Text = "X"
+closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeButton.TextSize = 14
+closeButton.Font = Enum.Font.GothamBold
+closeButton.Parent = topBar
+hookClickSound(closeButton)
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 6)
+closeCorner.Parent = closeButton
+
+local toggleSizeButton = Instance.new("TextButton")
+toggleSizeButton.Name = "ToggleSizeButton"
+toggleSizeButton.Size = UDim2.fromOffset(26, 26)
+toggleSizeButton.Position = UDim2.new(1, -64, 0.5, -13)
+toggleSizeButton.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+toggleSizeButton.BackgroundTransparency = 0.25
+toggleSizeButton.Text = "-"
+toggleSizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleSizeButton.TextSize = 16
+toggleSizeButton.Font = Enum.Font.GothamBold
+toggleSizeButton.Parent = topBar
+hookClickSound(toggleSizeButton)
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 6)
+toggleCorner.Parent = toggleSizeButton
+
+local moveEmoteButton = Instance.new("TextButton")
+moveEmoteButton.Name = "StopPlayMoveButton"
+moveEmoteButton.Size = UDim2.fromOffset(48, 26)
+moveEmoteButton.Position = UDim2.new(1, -116, 0.5, -13)
+moveEmoteButton.BackgroundColor3 = Color3.fromRGB(28, 125, 62)
+moveEmoteButton.BackgroundTransparency = 0.2
+moveEmoteButton.Text = "Play"
+moveEmoteButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+moveEmoteButton.TextSize = 11
+moveEmoteButton.Font = Enum.Font.GothamBold
+moveEmoteButton.Parent = topBar
+hookClickSound(moveEmoteButton)
+
+local moveEmoteCorner = Instance.new("UICorner")
+moveEmoteCorner.CornerRadius = UDim.new(0, 6)
+moveEmoteCorner.Parent = moveEmoteButton
+
+-- Botón "Anclados 📌" negro translúcido
+local pinnedMenuButton = Instance.new("TextButton")
+pinnedMenuButton.Name = "PinnedMenuButton"
+pinnedMenuButton.Size = UDim2.fromOffset(78, 26)
+pinnedMenuButton.Position = UDim2.new(1, -198, 0.5, -13)
+pinnedMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+pinnedMenuButton.BackgroundTransparency = 0.25
+pinnedMenuButton.Text = "Anclados 📌"
+pinnedMenuButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+pinnedMenuButton.TextSize = 10
+pinnedMenuButton.Font = Enum.Font.GothamBold
+pinnedMenuButton.TextTruncate = Enum.TextTruncate.AtEnd
+pinnedMenuButton.Parent = topBar
+hookClickSound(pinnedMenuButton)
+
+local pinnedMenuCorner = Instance.new("UICorner")
+pinnedMenuCorner.CornerRadius = UDim.new(0, 6)
+pinnedMenuCorner.Parent = pinnedMenuButton
+
+local pinnedMenuStroke = Instance.new("UIStroke")
+pinnedMenuStroke.Color = Color3.fromRGB(0, 0, 0)
+pinnedMenuStroke.Thickness = 1.2
+pinnedMenuStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+pinnedMenuStroke.Parent = pinnedMenuButton
+
+-- Botón "⭐️ Favoritos" negro translúcido
+local favoritesMenuButton = Instance.new("TextButton")
+favoritesMenuButton.Name = "FavoritesMenuButton"
+favoritesMenuButton.Size = UDim2.fromOffset(82, 26)
+favoritesMenuButton.Position = UDim2.new(1, -284, 0.5, -13)
+favoritesMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+favoritesMenuButton.BackgroundTransparency = 0.25
+favoritesMenuButton.Text = "⭐️ Favoritos"
+favoritesMenuButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+favoritesMenuButton.TextSize = 10
+favoritesMenuButton.Font = Enum.Font.GothamBold
+favoritesMenuButton.TextTruncate = Enum.TextTruncate.AtEnd
+favoritesMenuButton.Parent = topBar
+hookClickSound(favoritesMenuButton)
+
+local favMenuCorner = Instance.new("UICorner")
+favMenuCorner.CornerRadius = UDim.new(0, 6)
+favMenuCorner.Parent = favoritesMenuButton
+
+local favMenuStroke = Instance.new("UIStroke")
+favMenuStroke.Color = Color3.fromRGB(0, 0, 0)
+favMenuStroke.Thickness = 1.2
+favMenuStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+favMenuStroke.Parent = favoritesMenuButton
+
+local function refreshMoveEmoteButtonVisual()
+	if stopOnMoveEnabled then
+		moveEmoteButton.Text = "Stop"
+		moveEmoteButton.BackgroundColor3 = Color3.fromRGB(150, 32, 42)
+		moveEmoteButton.BackgroundTransparency = 0.2
+	else
+		moveEmoteButton.Text = "Play"
+		moveEmoteButton.BackgroundColor3 = Color3.fromRGB(28, 125, 62)
+		moveEmoteButton.BackgroundTransparency = 0.2
+	end
+end
+
+refreshMoveEmoteButtonVisual()
+
+moveEmoteButton.MouseButton1Click:Connect(function()
+	stopOnMoveEnabled = not stopOnMoveEnabled
+	refreshMoveEmoteButtonVisual()
+end)
+
+-- TextBox "Search" negro translúcido para buscar emotes por nombre
+local searchBox = Instance.new("TextBox")
+searchBox.Name = "Search"
+searchBox.Size = UDim2.new(1, -20, 0, 32)
+searchBox.Position = UDim2.fromOffset(10, 46)
+searchBox.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+searchBox.BackgroundTransparency = 0.32
+searchBox.PlaceholderText = "Search"
+searchBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 160)
+searchBox.Text = ""
+searchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+searchBox.TextSize = 13
+searchBox.Font = Enum.Font.Gotham
+searchBox.ClearTextOnFocus = false
+searchBox.Parent = mainFrame
+
+local searchCorner = Instance.new("UICorner")
+searchCorner.CornerRadius = UDim.new(0, 8)
+searchCorner.Parent = searchBox
+
+local searchStroke = Instance.new("UIStroke")
+searchStroke.Color = Color3.fromRGB(70, 70, 82)
+searchStroke.Thickness = 1
+searchStroke.Parent = searchBox
+
+-- Contenedor desplazable de emotes negro translúcido
+local scrollFrame = Instance.new("ScrollingFrame")
+scrollFrame.Name = "EmotesList"
+scrollFrame.Size = UDim2.new(1, -20, 1, -110)
+scrollFrame.Position = UDim2.fromOffset(10, 84)
+scrollFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+scrollFrame.BackgroundTransparency = 0.42
+scrollFrame.ScrollBarThickness = 5
+scrollFrame.ScrollBarImageColor3 = Color3.fromRGB(130, 130, 145)
+scrollFrame.CanvasSize = UDim2.fromOffset(0, 0)
+scrollFrame.Parent = mainFrame
+
+local scrollCorner = Instance.new("UICorner")
+scrollCorner.CornerRadius = UDim.new(0, 8)
+scrollCorner.Parent = scrollFrame
+
+local gridLayout = Instance.new("UIGridLayout")
+gridLayout.CellSize = UDim2.fromOffset(186, 224)
+gridLayout.CellPadding = UDim2.fromOffset(8, 10)
+gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+gridLayout.Parent = scrollFrame
+
+gridLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	scrollFrame.CanvasSize = UDim2.fromOffset(0, gridLayout.AbsoluteContentSize.Y + 18)
+end)
+
+-- =========================================================================
+-- MODAL DE DETALLE DEL EMOTE (Sin slider de posición, más grande y más abajo)
+-- =========================================================================
+local DETAIL_MODAL_WIDTH = 300
+local DETAIL_MODAL_HEIGHT = 368
+local DETAIL_MODAL_Y_OFFSET = -156
+
+local detailScreenGui = Instance.new("ScreenGui")
+detailScreenGui.Name = "FlowEmotes_DetailOverlay"
+detailScreenGui.ResetOnSpawn = false
+detailScreenGui.IgnoreGuiInset = true
+detailScreenGui.DisplayOrder = 100
+detailScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+detailScreenGui.Parent = playerGui
+
+local detailBackdrop = Instance.new("Frame")
+detailBackdrop.Name = "EmoteDetailBackdrop"
+detailBackdrop.Size = UDim2.new(1, 120, 1, 120)
+detailBackdrop.Position = UDim2.fromOffset(-60, -60)
+detailBackdrop.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+detailBackdrop.BackgroundTransparency = 0.48
+detailBackdrop.BorderSizePixel = 0
+detailBackdrop.Visible = false
+detailBackdrop.ZIndex = 30
+detailBackdrop.Parent = detailScreenGui
+
+local detailModal = Instance.new("Frame")
+detailModal.Name = "EmoteDetailModal"
+detailModal.Size = UDim2.fromOffset(DETAIL_MODAL_WIDTH, DETAIL_MODAL_HEIGHT)
+detailModal.Position = UDim2.new(0.5, -math.floor(DETAIL_MODAL_WIDTH / 2), 0.5, DETAIL_MODAL_Y_OFFSET)
+detailModal.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+detailModal.BackgroundTransparency = 0.22
+detailModal.BorderSizePixel = 0
+detailModal.ZIndex = 31
+detailModal.Parent = detailBackdrop
+
+local detailScale = Instance.new("UIScale")
+detailScale.Scale = 1
+detailScale.Parent = detailModal
+
+local function updateDetailModalScale()
+	local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(800, 600)
+	local scaleW = (vp.X - 24) / DETAIL_MODAL_WIDTH
+	local scaleH = (vp.Y - 24) / DETAIL_MODAL_HEIGHT
+	detailScale.Scale = math.clamp(math.min(scaleW, scaleH, 1), 0.75, 1)
+end
+
+updateDetailModalScale()
+if workspace.CurrentCamera then
+	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateDetailModalScale)
+end
+
+local detailCorner = Instance.new("UICorner")
+detailCorner.CornerRadius = UDim.new(0, 12)
+detailCorner.Parent = detailModal
+
+local detailStroke = Instance.new("UIStroke")
+detailStroke.Thickness = 2.2
+detailStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+detailStroke.Parent = detailModal
+attachLuxuryRainbowStroke(detailStroke, 48)
+
+local closeDetailButton = Instance.new("TextButton")
+closeDetailButton.Name = "CloseDetailButton"
+closeDetailButton.Size = UDim2.fromOffset(28, 28)
+closeDetailButton.Position = UDim2.new(1, -34, 0, 6)
+closeDetailButton.BackgroundColor3 = Color3.fromRGB(195, 24, 38)
+closeDetailButton.BackgroundTransparency = 0.1
+closeDetailButton.Text = "X"
+closeDetailButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeDetailButton.TextSize = 14
+closeDetailButton.Font = Enum.Font.GothamBold
+closeDetailButton.ZIndex = 45
+closeDetailButton.Parent = detailModal
+hookClickSound(closeDetailButton)
+
+local closeDetailCorner = Instance.new("UICorner")
+closeDetailCorner.CornerRadius = UDim.new(0, 6)
+closeDetailCorner.Parent = closeDetailButton
+
+-- Imagen del emote
+local bigEmoteImage = Instance.new("ImageLabel")
+bigEmoteImage.Name = "BigEmoteImage"
+bigEmoteImage.Size = UDim2.fromOffset(92, 92)
+bigEmoteImage.Position = UDim2.new(0.5, -46, 0, 10)
+bigEmoteImage.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+bigEmoteImage.BackgroundTransparency = 0.35
+bigEmoteImage.ScaleType = Enum.ScaleType.Fit
+bigEmoteImage.ZIndex = 32
+bigEmoteImage.Parent = detailModal
+
+local bigEmoteCorner = Instance.new("UICorner")
+bigEmoteCorner.CornerRadius = UDim.new(0, 10)
+bigEmoteCorner.Parent = bigEmoteImage
+
+local bigEmoteStroke = Instance.new("UIStroke")
+bigEmoteStroke.Color = Color3.fromRGB(80, 80, 96)
+bigEmoteStroke.Thickness = 1.2
+bigEmoteStroke.Parent = bigEmoteImage
+
+-- Nombre del emote
+local detailEmoteName = Instance.new("TextLabel")
+detailEmoteName.Name = "DetailEmoteName"
+detailEmoteName.Size = UDim2.new(1, -20, 0, 20)
+detailEmoteName.Position = UDim2.fromOffset(10, 105)
+detailEmoteName.BackgroundTransparency = 1
+detailEmoteName.Text = "Nombre del Emote"
+detailEmoteName.TextColor3 = Color3.fromRGB(255, 255, 255)
+detailEmoteName.TextSize = 14
+detailEmoteName.Font = Enum.Font.GothamBold
+detailEmoteName.TextTruncate = Enum.TextTruncate.AtEnd
+detailEmoteName.ZIndex = 32
+detailEmoteName.Parent = detailModal
+
+-- Fila "Por [Foto Usuario/Comunidad] [Nombre + badge última letra] [@username o Comunidad]"
+local creatorBox = Instance.new("Frame")
+creatorBox.Name = "CreatorBox"
+creatorBox.Size = UDim2.new(1, -20, 0, 46)
+creatorBox.Position = UDim2.fromOffset(10, 128)
+creatorBox.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+creatorBox.BackgroundTransparency = 0.35
+creatorBox.BorderSizePixel = 0
+creatorBox.ZIndex = 32
+creatorBox.Parent = detailModal
+
+local creatorBoxCorner = Instance.new("UICorner")
+creatorBoxCorner.CornerRadius = UDim.new(0, 8)
+creatorBoxCorner.Parent = creatorBox
+
+local creatorBoxStroke = Instance.new("UIStroke")
+creatorBoxStroke.Color = Color3.fromRGB(65, 65, 80)
+creatorBoxStroke.Thickness = 1
+creatorBoxStroke.Parent = creatorBox
+
+local porLabel = Instance.new("TextLabel")
+porLabel.Name = "PorLabel"
+porLabel.Size = UDim2.fromOffset(22, 18)
+porLabel.Position = UDim2.fromOffset(6, 14)
+porLabel.BackgroundTransparency = 1
+porLabel.Text = "Por"
+porLabel.TextColor3 = Color3.fromRGB(185, 185, 198)
+porLabel.TextSize = 11
+porLabel.Font = Enum.Font.GothamSemibold
+porLabel.TextXAlignment = Enum.TextXAlignment.Left
+porLabel.ZIndex = 33
+porLabel.Parent = creatorBox
+
+local creatorAvatar = Instance.new("ImageLabel")
+creatorAvatar.Name = "CreatorAvatar"
+creatorAvatar.Size = UDim2.fromOffset(32, 32)
+creatorAvatar.Position = UDim2.fromOffset(29, 7)
+creatorAvatar.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+creatorAvatar.BackgroundTransparency = 0.3
+creatorAvatar.ScaleType = Enum.ScaleType.Crop
+creatorAvatar.ZIndex = 33
+creatorAvatar.Parent = creatorBox
+
+local creatorAvatarCorner = Instance.new("UICorner")
+creatorAvatarCorner.CornerRadius = UDim.new(1, 0)
+creatorAvatarCorner.Parent = creatorAvatar
+
+local creatorAvatarStroke = Instance.new("UIStroke")
+creatorAvatarStroke.Color = Color3.fromRGB(115, 115, 135)
+creatorAvatarStroke.Thickness = 1.2
+creatorAvatarStroke.Parent = creatorAvatar
+
+-- Contenedor para DisplayName/Comunidad + insignia de verificación pegada a la última letra
+local displayNameHolder = Instance.new("Frame")
+displayNameHolder.Name = "DisplayNameHolder"
+displayNameHolder.Size = UDim2.new(1, -70, 0, 17)
+displayNameHolder.Position = UDim2.fromOffset(66, 5)
+displayNameHolder.BackgroundTransparency = 1
+displayNameHolder.ClipsDescendants = false
+displayNameHolder.ZIndex = 33
+displayNameHolder.Parent = creatorBox
+
+local creatorDisplayNameLabel = Instance.new("TextLabel")
+creatorDisplayNameLabel.Name = "CreatorDisplayName"
+creatorDisplayNameLabel.Size = UDim2.fromScale(1, 1)
+creatorDisplayNameLabel.BackgroundTransparency = 1
+creatorDisplayNameLabel.Text = "Cargando..."
+creatorDisplayNameLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+creatorDisplayNameLabel.TextSize = 12
+creatorDisplayNameLabel.Font = Enum.Font.GothamBold
+creatorDisplayNameLabel.TextXAlignment = Enum.TextXAlignment.Left
+creatorDisplayNameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+creatorDisplayNameLabel.ZIndex = 33
+creatorDisplayNameLabel.Parent = displayNameHolder
+
+local verifiedBadgeImage = Instance.new("ImageLabel")
+verifiedBadgeImage.Name = "VerifiedBadge"
+verifiedBadgeImage.Size = UDim2.fromOffset(13, 13)
+verifiedBadgeImage.Position = UDim2.fromOffset(0, 2)
+verifiedBadgeImage.BackgroundTransparency = 1
+verifiedBadgeImage.Image = "rbxassetid://" .. tostring(VERIFIED_BADGE_ASSET_ID)
+verifiedBadgeImage.ScaleType = Enum.ScaleType.Fit
+verifiedBadgeImage.Visible = false
+verifiedBadgeImage.ZIndex = 35
+verifiedBadgeImage.Parent = displayNameHolder
+
+local creatorUsernameLabel = Instance.new("TextLabel")
+creatorUsernameLabel.Name = "CreatorUsername"
+creatorUsernameLabel.Size = UDim2.new(1, -70, 0, 15)
+creatorUsernameLabel.Position = UDim2.fromOffset(66, 24)
+creatorUsernameLabel.BackgroundTransparency = 1
+creatorUsernameLabel.Text = "@..."
+creatorUsernameLabel.TextColor3 = Color3.fromRGB(165, 165, 180)
+creatorUsernameLabel.TextSize = 10
+creatorUsernameLabel.Font = Enum.Font.Gotham
+creatorUsernameLabel.TextXAlignment = Enum.TextXAlignment.Left
+creatorUsernameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+creatorUsernameLabel.ZIndex = 33
+creatorUsernameLabel.Parent = creatorBox
+
+-- =========================================================================
+-- CONTROL DE VELOCIDAD DEL EMOTE + BOTÓN REGRESAR CONFIGURACIÓN
+-- =========================================================================
+local controlsBox = Instance.new("Frame")
+controlsBox.Name = "EmoteControlsBox"
+controlsBox.Size = UDim2.new(1, -20, 0, 84)
+controlsBox.Position = UDim2.fromOffset(10, 180)
+controlsBox.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+controlsBox.BackgroundTransparency = 0.36
+controlsBox.BorderSizePixel = 0
+controlsBox.ZIndex = 32
+controlsBox.Parent = detailModal
+
+local controlsCorner = Instance.new("UICorner")
+controlsCorner.CornerRadius = UDim.new(0, 8)
+controlsCorner.Parent = controlsBox
+
+local controlsStroke = Instance.new("UIStroke")
+controlsStroke.Color = Color3.fromRGB(72, 72, 88)
+controlsStroke.Thickness = 1
+controlsStroke.Parent = controlsBox
+
+local speedHeaderLabel = Instance.new("TextLabel")
+speedHeaderLabel.Name = "SpeedLabel"
+speedHeaderLabel.Size = UDim2.new(1, -68, 0, 16)
+speedHeaderLabel.Position = UDim2.fromOffset(7, 5)
+speedHeaderLabel.BackgroundTransparency = 1
+speedHeaderLabel.Text = "Velocidad: 1.0x"
+speedHeaderLabel.TextColor3 = Color3.fromRGB(245, 245, 255)
+speedHeaderLabel.TextSize = 10
+speedHeaderLabel.Font = Enum.Font.GothamBold
+speedHeaderLabel.TextXAlignment = Enum.TextXAlignment.Left
+speedHeaderLabel.ZIndex = 33
+speedHeaderLabel.Parent = controlsBox
+
+local speedInputBox = Instance.new("TextBox")
+speedInputBox.Name = "SpeedInput"
+speedInputBox.Size = UDim2.fromOffset(54, 16)
+speedInputBox.Position = UDim2.new(1, -61, 0, 5)
+speedInputBox.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+speedInputBox.BackgroundTransparency = 0.2
+speedInputBox.Text = "1.0"
+speedInputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+speedInputBox.TextSize = 10
+speedInputBox.Font = Enum.Font.GothamBold
+speedInputBox.ClearTextOnFocus = true
+speedInputBox.ZIndex = 34
+speedInputBox.Parent = controlsBox
+
+local speedInputCorner = Instance.new("UICorner")
+speedInputCorner.CornerRadius = UDim.new(0, 5)
+speedInputCorner.Parent = speedInputBox
+
+local speedTrack = Instance.new("Frame")
+speedTrack.Name = "SpeedSliderTrack"
+speedTrack.Size = UDim2.new(1, -14, 0, 9)
+speedTrack.Position = UDim2.fromOffset(7, 26)
+speedTrack.BackgroundColor3 = Color3.fromRGB(28, 28, 36)
+speedTrack.BackgroundTransparency = 0.15
+speedTrack.BorderSizePixel = 0
+speedTrack.ZIndex = 33
+speedTrack.Parent = controlsBox
+
+local speedTrackCorner = Instance.new("UICorner")
+speedTrackCorner.CornerRadius = UDim.new(1, 0)
+speedTrackCorner.Parent = speedTrack
+
+local speedFill = Instance.new("Frame")
+speedFill.Name = "SpeedSliderFill"
+speedFill.Size = UDim2.fromScale(0.2, 1)
+speedFill.BackgroundColor3 = Color3.fromRGB(85, 115, 245)
+speedFill.BorderSizePixel = 0
+speedFill.ZIndex = 34
+speedFill.Parent = speedTrack
+
+local speedFillCorner = Instance.new("UICorner")
+speedFillCorner.CornerRadius = UDim.new(1, 0)
+speedFillCorner.Parent = speedFill
+
+local speedKnob = Instance.new("TextButton")
+speedKnob.Name = "SpeedSliderKnob"
+speedKnob.Size = UDim2.fromOffset(16, 16)
+speedKnob.Position = UDim2.new(0.2, -8, 0.5, -8)
+speedKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+speedKnob.Text = ""
+speedKnob.ZIndex = 35
+speedKnob.Parent = speedTrack
+
+local speedKnobCorner = Instance.new("UICorner")
+speedKnobCorner.CornerRadius = UDim.new(1, 0)
+speedKnobCorner.Parent = speedKnob
+
+-- Botón "Regresar configuración"
+local resetConfigButton = Instance.new("TextButton")
+resetConfigButton.Name = "ResetEmoteConfigButton"
+resetConfigButton.Size = UDim2.new(1, -14, 0, 30)
+resetConfigButton.Position = UDim2.fromOffset(7, 46)
+resetConfigButton.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+resetConfigButton.BackgroundTransparency = 0.15
+resetConfigButton.Text = "Regresar configuración"
+resetConfigButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+resetConfigButton.TextSize = 11
+resetConfigButton.Font = Enum.Font.GothamBold
+resetConfigButton.ZIndex = 34
+resetConfigButton.Parent = controlsBox
+hookClickSound(resetConfigButton)
+
+local resetConfigCorner = Instance.new("UICorner")
+resetConfigCorner.CornerRadius = UDim.new(0, 7)
+resetConfigCorner.Parent = resetConfigButton
+
+local resetConfigStroke = Instance.new("UIStroke")
+resetConfigStroke.Color = Color3.fromRGB(115, 115, 138)
+resetConfigStroke.Thickness = 1.2
+resetConfigStroke.Parent = resetConfigButton
+
+-- Botones de acción en el detalle: [Usar] [Anclar 📌 / Dejar de anclar 📌] [⭐️ Favorito]
+local detailUseButton = Instance.new("TextButton")
+detailUseButton.Name = "DetailUseButton"
+detailUseButton.Size = UDim2.new(1, -20, 0, 30)
+detailUseButton.Position = UDim2.fromOffset(10, 272)
+detailUseButton.BackgroundColor3 = Color3.fromRGB(68, 82, 215)
+detailUseButton.BackgroundTransparency = 0.18
+detailUseButton.Text = "Usar"
+detailUseButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+detailUseButton.TextSize = 12
+detailUseButton.Font = Enum.Font.GothamBold
+detailUseButton.ZIndex = 33
+detailUseButton.Parent = detailModal
+hookClickSound(detailUseButton)
+
+local detailUseCorner = Instance.new("UICorner")
+detailUseCorner.CornerRadius = UDim.new(0, 8)
+detailUseCorner.Parent = detailUseButton
+
+local detailPinButton = Instance.new("TextButton")
+detailPinButton.Name = "DetailPinButton"
+detailPinButton.Size = UDim2.new(0.64, -13, 0, 30)
+detailPinButton.Position = UDim2.fromOffset(10, 310)
+detailPinButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+detailPinButton.BackgroundTransparency = 0.18
+detailPinButton.Text = "Anclar 📌"
+detailPinButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+detailPinButton.TextSize = 10
+detailPinButton.Font = Enum.Font.GothamBold
+detailPinButton.TextTruncate = Enum.TextTruncate.AtEnd
+detailPinButton.ZIndex = 33
+detailPinButton.Parent = detailModal
+hookClickSound(detailPinButton)
+
+local detailPinCorner = Instance.new("UICorner")
+detailPinCorner.CornerRadius = UDim.new(0, 8)
+detailPinCorner.Parent = detailPinButton
+
+local detailPinStroke = Instance.new("UIStroke")
+detailPinStroke.Color = Color3.fromRGB(0, 0, 0)
+detailPinStroke.Thickness = 1.4
+detailPinStroke.Parent = detailPinButton
+
+local detailFavButton = Instance.new("TextButton")
+detailFavButton.Name = "DetailFavButton"
+detailFavButton.Size = UDim2.new(0.36, -10, 0, 30)
+detailFavButton.Position = UDim2.new(0.64, 0, 0, 310)
+detailFavButton.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+detailFavButton.BackgroundTransparency = 0.22
+detailFavButton.Text = "⭐️ Favorito"
+detailFavButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+detailFavButton.TextSize = 10
+detailFavButton.Font = Enum.Font.GothamBold
+detailFavButton.TextTruncate = Enum.TextTruncate.AtEnd
+detailFavButton.ZIndex = 33
+detailFavButton.Parent = detailModal
+hookClickSound(detailFavButton)
+
+local detailFavCorner = Instance.new("UICorner")
+detailFavCorner.CornerRadius = UDim.new(0, 8)
+detailFavCorner.Parent = detailFavButton
+
+local detailFavStroke = Instance.new("UIStroke")
+detailFavStroke.Color = Color3.fromRGB(0, 0, 0)
+detailFavStroke.Thickness = 1.4
+detailFavStroke.Parent = detailFavButton
+
+local activeDetailEntry: EmoteCardEntry? = nil
+local activeDetailToken = 0
+
+local function applyLiveSpeedAdjustment(entry: EmoteCardEntry)
+	if not currentTrack or currentTrackAssetId ~= entry.assetId then
+		return
+	end
+	pcall(function()
+		currentTrack:AdjustSpeed(entry.customSpeed)
+	end)
+end
+
+local function refreshSpeedUI()
+	if not activeDetailEntry then
+		return
+	end
+
+	local speedVal = math.clamp(activeDetailEntry.customSpeed, MIN_EMOTE_SPEED, MAX_EMOTE_SPEED)
+	local speedAlpha = (speedVal - MIN_EMOTE_SPEED) / (MAX_EMOTE_SPEED - MIN_EMOTE_SPEED)
+	speedFill.Size = UDim2.fromScale(math.clamp(speedAlpha, 0, 1), 1)
+	speedKnob.Position = UDim2.new(math.clamp(speedAlpha, 0, 1), -8, 0.5, -8)
+	speedHeaderLabel.Text = string.format("Velocidad: %.1fx", speedVal)
+	if not speedInputBox:IsFocused() then
+		speedInputBox.Text = string.format("%.1f", speedVal)
+	end
+end
+
+local function setEntrySpeed(entry: EmoteCardEntry, rawSpeed: number, syncLiveTrack: boolean)
+	local clamped = math.clamp(math.floor(rawSpeed * 10 + 0.5) / 10, MIN_EMOTE_SPEED, MAX_EMOTE_SPEED)
+	entry.customSpeed = clamped
+	if activeDetailEntry == entry then
+		refreshSpeedUI()
+	end
+	if syncLiveTrack then
+		applyLiveSpeedAdjustment(entry)
+	end
+end
+
+local function updateSpeedSliderFromInputX(inputX: number)
+	if not activeDetailEntry then
+		return
+	end
+	local width = math.max(1, speedTrack.AbsoluteSize.X)
+	local alpha = math.clamp((inputX - speedTrack.AbsolutePosition.X) / width, 0, 1)
+	local value = MIN_EMOTE_SPEED + alpha * (MAX_EMOTE_SPEED - MIN_EMOTE_SPEED)
+	setEntrySpeed(activeDetailEntry, value, true)
+end
+
+local function beginSpeedSliderDrag(input: InputObject)
+	if not activeDetailEntry then
+		return
+	end
+	isDraggingDetailSlider = true
+	updateSpeedSliderFromInputX(input.Position.X)
+end
+
+speedTrack.InputBegan:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		beginSpeedSliderDrag(input)
+	end
+end)
+
+speedKnob.InputBegan:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		beginSpeedSliderDrag(input)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input: InputObject)
+	if not isDraggingDetailSlider then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		updateSpeedSliderFromInputX(input.Position.X)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if isDraggingDetailSlider then
+			isDraggingDetailSlider = false
+		end
+	end
+end)
+
+speedInputBox.FocusLost:Connect(function()
+	if not activeDetailEntry then
+		return
+	end
+	local parsed = tonumber(speedInputBox.Text)
+	if parsed then
+		setEntrySpeed(activeDetailEntry, parsed, true)
+	else
+		refreshSpeedUI()
+	end
+end)
+
+resetConfigButton.MouseButton1Click:Connect(function()
+	if not activeDetailEntry then
+		return
+	end
+	activeDetailEntry.customSpeed = DEFAULT_EMOTE_SPEED
+	refreshSpeedUI()
+	applyLiveSpeedAdjustment(activeDetailEntry)
+end)
+
+-- Posiciona la verificación justo al lado de la última letra visible del DisplayName
+local function positionVerifiedBadgeNearLastLetter(displayName: string, isVerified: boolean)
+	if not isVerified then
+		verifiedBadgeImage.Visible = false
+		return
+	end
+
+	local holderWidth = math.max(20, displayNameHolder.AbsoluteSize.X)
+	local badgeWidth = verifiedBadgeImage.AbsoluteSize.X
+	local maxTextWidth = math.max(10, holderWidth - badgeWidth - 3)
+
+	local measured = TextService:GetTextSize(
+		displayName,
+		creatorDisplayNameLabel.TextSize,
+		creatorDisplayNameLabel.Font,
+		Vector2.new(10000, displayNameHolder.AbsoluteSize.Y)
+	)
+
+	local textWidthClamped = math.min(measured.X, maxTextWidth)
+	local badgeX = math.clamp(textWidthClamped + 3, 0, math.max(0, holderWidth - badgeWidth))
+	verifiedBadgeImage.Position = UDim2.fromOffset(badgeX, math.floor((displayNameHolder.AbsoluteSize.Y - verifiedBadgeImage.AbsoluteSize.Y) * 0.5))
+	verifiedBadgeImage.Visible = true
+end
+
+local function refreshDetailButtons()
+	if not activeDetailEntry then
+		return
+	end
+
+	if activeDetailEntry.pinned then
+		detailPinButton.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+		detailPinButton.Text = "Dejar de anclar 📌"
+	else
+		detailPinButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+		detailPinButton.Text = "Anclar 📌"
+	end
+
+	if activeDetailEntry.favorite then
+		detailFavButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+		detailFavButton.Text = "⭐️ Quitar Fav"
+	else
+		detailFavButton.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+		detailFavButton.Text = "⭐️ Favorito"
+	end
+end
+
+local function loadCreatorDetailsAsync(assetId: number, requestToken: number)
+	local okInfo, info = pcall(function()
+		return MarketplaceService:GetProductInfoAsync(assetId, Enum.InfoType.Asset)
+	end)
+
+	if activeDetailToken ~= requestToken then
+		return
+	end
+
+	if not okInfo or not info or typeof(info.Creator) ~= "table" then
+		creatorDisplayNameLabel.Text = "Creador desconocido"
+		creatorUsernameLabel.Text = "@desconocido"
+		verifiedBadgeImage.Visible = false
+		return
+	end
+
+	local creatorId = tonumber(info.Creator.Id) or 0
+	local creatorName = tostring(info.Creator.Name or "Roblox")
+	local creatorType = info.Creator.CreatorType
+	local isGroup = (creatorType == Enum.CreatorType.Group) or (tostring(creatorType) == "Group")
+
+	if creatorId <= 0 then
+		creatorDisplayNameLabel.Text = creatorName
+		creatorUsernameLabel.Text = isGroup and "Comunidad" or ("@" .. creatorName)
+		verifiedBadgeImage.Visible = false
+		positionVerifiedBadgeNearLastLetter(creatorName, false)
+		return
+	end
+
+	if isGroup then
+		if groupCreatorCache[creatorId] then
+			local cachedGroup = groupCreatorCache[creatorId]
+			creatorDisplayNameLabel.Text = cachedGroup.DisplayName
+			creatorUsernameLabel.Text = "Comunidad"
+			if cachedGroup.AvatarUrl then
+				creatorAvatar.Image = cachedGroup.AvatarUrl
+			end
+			verifiedBadgeImage.Visible = false
+			return
+		end
+
+		local groupDisplayName = creatorName
+		local okGroupInfo, groupInfo = pcall(function()
+			return GroupService:GetGroupInfoAsync(creatorId)
+		end)
+		if okGroupInfo and typeof(groupInfo) == "table" and typeof(groupInfo.Name) == "string" and groupInfo.Name ~= "" then
+			groupDisplayName = groupInfo.Name
+		end
+
+		local groupIconUrl = "rbxthumb://type=GroupIcon&id=" .. tostring(creatorId) .. "&w=150&h=150"
+
+		groupCreatorCache[creatorId] = {
+			IsGroup = true,
+			DisplayName = groupDisplayName,
+			Username = "",
+			Verified = false,
+			AvatarUrl = groupIconUrl,
+		}
+
+		if activeDetailToken ~= requestToken then
+			return
+		end
+
+		creatorDisplayNameLabel.Text = groupDisplayName
+		creatorUsernameLabel.Text = "Comunidad"
+		creatorAvatar.Image = groupIconUrl
+		verifiedBadgeImage.Visible = false
+		return
+	end
+
+	if userCreatorCache[creatorId] then
+		local cachedUser = userCreatorCache[creatorId]
+		creatorDisplayNameLabel.Text = cachedUser.DisplayName
+		creatorUsernameLabel.Text = "@" .. cachedUser.Username
+		if cachedUser.AvatarUrl then
+			creatorAvatar.Image = cachedUser.AvatarUrl
+		end
+		positionVerifiedBadgeNearLastLetter(cachedUser.DisplayName, cachedUser.Verified)
+		return
+	end
+
+	local displayName = creatorName
+	local username = creatorName
+	local isVerified = false
+
+	local okUsers, userInfos = pcall(function()
+		return UserService:GetUserInfosByUserIdsAsync({ creatorId })
+	end)
+	if okUsers and typeof(userInfos) == "table" and userInfos[1] then
+		local uInfo = userInfos[1]
+		if typeof(uInfo.DisplayName) == "string" and uInfo.DisplayName ~= "" then
+			displayName = uInfo.DisplayName
+		end
+		if typeof(uInfo.Username) == "string" and uInfo.Username ~= "" then
+			username = uInfo.Username
+		end
+		if typeof(uInfo.HasVerifiedBadge) == "boolean" then
+			isVerified = uInfo.HasVerifiedBadge
+		end
+	end
+
+	local avatarUrl: string? = nil
+	local okThumb, thumbContent = pcall(function()
+		return Players:GetUserThumbnailAsync(creatorId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+	end)
+	if okThumb and typeof(thumbContent) == "string" and thumbContent ~= "" then
+		avatarUrl = thumbContent
+	end
+
+	userCreatorCache[creatorId] = {
+		IsGroup = false,
+		DisplayName = displayName,
+		Username = username,
+		Verified = isVerified,
+		AvatarUrl = avatarUrl,
+	}
+
+	if activeDetailToken ~= requestToken then
+		return
+	end
+
+	creatorDisplayNameLabel.Text = displayName
+	creatorUsernameLabel.Text = "@" .. username
+	if avatarUrl then
+		creatorAvatar.Image = avatarUrl
+	end
+	positionVerifiedBadgeNearLastLetter(displayName, isVerified)
+end
+
+local function openEmoteDetail(entry: EmoteCardEntry)
+	updateDetailModalScale()
+	activeDetailEntry = entry
+	activeDetailToken += 1
+	local myToken = activeDetailToken
+
+	bigEmoteImage.Image = "rbxthumb://type=Asset&id=" .. tostring(entry.assetId) .. "&w=420&h=420"
+	detailEmoteName.Text = entry.data.Name
+	creatorDisplayNameLabel.Text = "Cargando..."
+	creatorUsernameLabel.Text = "..."
+	creatorAvatar.Image = ""
+	verifiedBadgeImage.Visible = false
+
+	refreshDetailButtons()
+	refreshSpeedUI()
+	detailBackdrop.Visible = true
+
+	task.spawn(function()
+		loadCreatorDetailsAsync(entry.assetId, myToken)
+	end)
+end
+
+closeDetailButton.MouseButton1Click:Connect(function()
+	activeDetailToken += 1
+	activeDetailEntry = nil
+	isDraggingDetailSlider = false
+	detailBackdrop.Visible = false
+end)
+
+detailBackdrop.InputBegan:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if input.Target == detailBackdrop then
+			playClickSound()
+			activeDetailToken += 1
+			activeDetailEntry = nil
+			isDraggingDetailSlider = false
+			detailBackdrop.Visible = false
+		end
+	end
+end)
+
+-- =========================================================================
+
+local function refreshVisibleEmotes()
+	local query = string.lower(searchBox.Text)
+	for _, entry in ipairs(emoteCards) do
+		local matchesSearch = (query == "") or (string.find(entry.name, query, 1, true) ~= nil)
+		local matchesMenu = false
+		if currentMenuMode == "Favorites" then
+			matchesMenu = entry.favorite
+		elseif currentMenuMode == "Pinned" then
+			matchesMenu = entry.pinned
+		else
+			matchesMenu = not entry.favorite
+		end
+		entry.frame.Visible = matchesSearch and matchesMenu
+	end
+end
+
+local function refreshMenuModeVisual()
+	favoritesMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+	favoritesMenuButton.BackgroundTransparency = 0.25
+	favoritesMenuButton.Text = "⭐️ Favoritos"
+	pinnedMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+	pinnedMenuButton.BackgroundTransparency = 0.25
+	pinnedMenuButton.Text = "Anclados 📌"
+
+	if currentMenuMode == "Favorites" then
+		titleLabel.Text = "⭐️ Favoritos"
+		titleLabel.Size = UDim2.new(1, -296, 1, 0)
+		titleLabel.Position = UDim2.fromOffset(10, 0)
+		versionLabel.Visible = false
+		favoritesMenuButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+		favoritesMenuButton.BackgroundTransparency = 0.15
+		favoritesMenuButton.Text = "🏠 Todos"
+	elseif currentMenuMode == "Pinned" then
+		titleLabel.Text = "Anclados 📌"
+		titleLabel.Size = UDim2.new(1, -296, 1, 0)
+		titleLabel.Position = UDim2.fromOffset(10, 0)
+		versionLabel.Visible = false
+		pinnedMenuButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+		pinnedMenuButton.BackgroundTransparency = 0.15
+		pinnedMenuButton.Text = "🏠 Todos"
+	else
+		titleLabel.Text = "Flow Emotes"
+		titleLabel.Size = UDim2.new(1, -296, 0, 18)
+		titleLabel.Position = UDim2.fromOffset(10, 3)
+		versionLabel.Visible = true
+	end
+
+	scrollFrame.CanvasPosition = Vector2.zero
+	refreshVisibleEmotes()
+end
+
+favoritesMenuButton.MouseButton1Click:Connect(function()
+	if currentMenuMode == "Favorites" then
+		currentMenuMode = "All"
+	else
+		currentMenuMode = "Favorites"
+	end
+	refreshMenuModeVisual()
+end)
+
+pinnedMenuButton.MouseButton1Click:Connect(function()
+	if currentMenuMode == "Pinned" then
+		currentMenuMode = "All"
+	else
+		currentMenuMode = "Pinned"
+	end
+	refreshMenuModeVisual()
+end)
+
+-- Cuadrito en la esquina inferior derecha negro translúcido para redimensionar
+local resizeHandle = Instance.new("TextButton")
+resizeHandle.Name = "ResizeHandle"
+resizeHandle.Size = UDim2.fromOffset(20, 20)
+resizeHandle.Position = UDim2.new(1, -22, 1, -22)
+resizeHandle.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+resizeHandle.BackgroundTransparency = 0.25
+resizeHandle.Text = "◢"
+resizeHandle.TextColor3 = Color3.fromRGB(235, 235, 245)
+resizeHandle.TextSize = 12
+resizeHandle.Font = Enum.Font.GothamBold
+resizeHandle.ZIndex = 10
+resizeHandle.Parent = mainFrame
+hookClickSound(resizeHandle)
+
+local resizeCorner = Instance.new("UICorner")
+resizeCorner.CornerRadius = UDim.new(0, 5)
+resizeCorner.Parent = resizeHandle
+
+local resizeStroke = Instance.new("UIStroke")
+resizeStroke.Color = Color3.fromRGB(130, 130, 150)
+resizeStroke.Thickness = 1
+resizeStroke.Parent = resizeHandle
+
+local resizeStartInputPos: Vector2? = nil
+local resizeStartSize: Vector2? = nil
+
+resizeHandle.InputBegan:Connect(function(input: InputObject)
+	if isCollapsed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		isResizing = true
+		mainFrame.Draggable = false
+		resizeStartInputPos = Vector2.new(input.Position.X, input.Position.Y)
+		resizeStartSize = Vector2.new(mainFrame.AbsoluteSize.X, mainFrame.AbsoluteSize.Y)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input: InputObject)
+	if not isResizing or not resizeStartInputPos or not resizeStartSize then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		local delta = Vector2.new(input.Position.X, input.Position.Y) - resizeStartInputPos
+		local newWidth = math.clamp(resizeStartSize.X + delta.X, MIN_WIDTH, MAX_WIDTH)
+		local newHeight = math.clamp(resizeStartSize.Y + delta.Y, MIN_HEIGHT, MAX_HEIGHT)
+		mainFrame.Size = UDim2.fromOffset(newWidth, newHeight)
+		expandedHeight = newHeight
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if isResizing then
+			isResizing = false
+			resizeStartInputPos = nil
+			resizeStartSize = nil
+			mainFrame.Draggable = true
+		end
+	end
+end)
+
+-- Animación fluida para contraer ("-") y expandir ("+") el menú
+local tweenInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+toggleSizeButton.MouseButton1Click:Connect(function()
+	if isAnimatingSize or isResizing then
+		return
+	end
+	isAnimatingSize = true
+
+	local targetCollapsed = not isCollapsed
+	local currentWidth = mainFrame.AbsoluteSize.X
+	if not targetCollapsed then
+		expandedHeight = math.clamp(expandedHeight, MIN_HEIGHT, MAX_HEIGHT)
+	end
+
+	local targetSize = targetCollapsed
+		and UDim2.fromOffset(currentWidth, COLLAPSED_HEIGHT)
+		or UDim2.fromOffset(currentWidth, expandedHeight)
+
+	if not targetCollapsed then
+		searchBox.Visible = true
+		scrollFrame.Visible = true
+		resizeHandle.Visible = true
+	end
+
+	local sizeTween = TweenService:Create(mainFrame, tweenInfo, { Size = targetSize })
+	sizeTween:Play()
+
+	sizeTween.Completed:Connect(function()
+		isCollapsed = targetCollapsed
+		isAnimatingSize = false
+
+		if isCollapsed then
+			searchBox.Visible = false
+			scrollFrame.Visible = false
+			resizeHandle.Visible = false
+			toggleSizeButton.Text = "+"
+		else
+			toggleSizeButton.Text = "-"
+		end
+	end)
+end)
+
+-- Cerrar menú al pulsar "X" y mostrar botón flotante "F"
+closeButton.MouseButton1Click:Connect(function()
+	mainFrame.Visible = false
+	openButton.Visible = true
+end)
+
+-- Reabrir menú al pulsar "F"
+openButton.MouseButton1Click:Connect(function()
+	mainFrame.Visible = true
+	openButton.Visible = false
+end)
+
+local function stopCurrentEmote()
+	if currentTrack then
+		pcall(function()
+			currentTrack:Stop(0.1)
+			currentTrack:Destroy()
+		end)
+		currentTrack = nil
+		currentTrackAssetId = nil
+	end
+end
+
+-- Cuando está en modo "Play" (stopOnMoveEnabled == false), caminar o saltar quita el emote
+local function shouldClearEmoteOnMoveOrJump(humanoid: Humanoid): boolean
+	if stopOnMoveEnabled then
+		return false
+	end
+
+	if humanoid.MoveDirection.Magnitude > 0.05 or humanoid.Jump then
+		return true
+	end
+
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
+		return true
+	end
+
+	return false
+end
+
+RunService.RenderStepped:Connect(function()
+	if not currentTrack or stopOnMoveEnabled then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+
+	if shouldClearEmoteOnMoveOrJump(humanoid) then
+		stopCurrentEmote()
+	end
+end)
+
+-- Recalcula LayoutOrder: anclados arriba (negativos) y no anclados en su orden original
+local function refreshLayoutOrders()
+	local totalPinned = #pinnedOrderList
+	for index, entry in ipairs(pinnedOrderList) do
+		entry.frame.LayoutOrder = -(totalPinned - index + 1)
+	end
+
+	for _, entry in ipairs(emoteCards) do
+		if not entry.pinned then
+			entry.frame.LayoutOrder = entry.originalOrder
+		end
+	end
+end
+
+local function unpinEntry(targetEntry: EmoteCardEntry)
+	if not targetEntry.pinned then
+		return
+	end
+
+	for i = #pinnedOrderList, 1, -1 do
+		if pinnedOrderList[i] == targetEntry then
+			table.remove(pinnedOrderList, i)
+		end
+	end
+
+	targetEntry.pinned = false
+	targetEntry.setPinnedState(false)
+	persistPinnedIds()
+	refreshLayoutOrders()
+	refreshVisibleEmotes()
+	if activeDetailEntry == targetEntry then
+		refreshDetailButtons()
+	end
+end
+
+local function togglePinEntry(targetEntry: EmoteCardEntry)
+	if targetEntry.pinned then
+		unpinEntry(targetEntry)
+		return
+	end
+
+	if #pinnedOrderList >= MAX_PINNED_EMOTES then
+		local randomIndex = math.random(1, #pinnedOrderList)
+		local removedRandomEntry = table.remove(pinnedOrderList, randomIndex)
+		if removedRandomEntry then
+			removedRandomEntry.pinned = false
+			removedRandomEntry.setPinnedState(false)
+		end
+	end
+
+	targetEntry.pinned = true
+	targetEntry.setPinnedState(true)
+	table.insert(pinnedOrderList, targetEntry)
+	persistPinnedIds()
+	refreshLayoutOrders()
+	refreshVisibleEmotes()
+	if activeDetailEntry == targetEntry then
+		refreshDetailButtons()
+	end
+end
+
+local function toggleFavoriteEntry(targetEntry: EmoteCardEntry)
+	targetEntry.favorite = not targetEntry.favorite
+	targetEntry.setFavoriteState(targetEntry.favorite)
+	persistFavoriteIds()
+	refreshVisibleEmotes()
+	if activeDetailEntry == targetEntry then
+		refreshDetailButtons()
+	end
+end
+
+-- Reproducir emote con velocidad configurable en Animator
+function tryPlayCatalogEmote(emoteData: EmoteData, entryRef: EmoteCardEntry?)
+	local character = player.Character or player.CharacterAdded:Wait()
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		warn("[Flow Emotes] No se encontró Humanoid en el personaje.")
+		return
+	end
+
+	local desiredSpeed = (entryRef and entryRef.customSpeed) or DEFAULT_EMOTE_SPEED
+
+	local resolvedAnimId = resolvedAnimIdCache[emoteData.AssetId] or EmoteAnimationOverrides[emoteData.AssetId] or emoteData.AnimationId
+
+	if not resolvedAnimId or resolvedAnimId == emoteData.AssetId then
+		local okObjects, objects = pcall(function()
+			return game:GetObjects("rbxassetid://" .. tostring(emoteData.AssetId))
+		end)
+		if okObjects and objects then
+			for _, obj in ipairs(objects) do
+				if obj:IsA("Animation") then
+					local numericId = tonumber(string.match(obj.AnimationId, "%d+"))
+					if numericId then
+						resolvedAnimId = numericId
+						emoteData.AnimationId = numericId
+						resolvedAnimIdCache[emoteData.AssetId] = numericId
+						break
+					end
+				elseif obj:IsA("Folder") or obj:IsA("Model") then
+					local animChild = obj:FindFirstChildWhichIsA("Animation", true)
+					if animChild then
+						local numericId = tonumber(string.match(animChild.AnimationId, "%d+"))
+						if numericId then
+							resolvedAnimId = numericId
+							emoteData.AnimationId = numericId
+							resolvedAnimIdCache[emoteData.AssetId] = numericId
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if not resolvedAnimId then
+		warn("[Flow Emotes] No se pudo resolver AnimationId para:", emoteData.Name, emoteData.AssetId)
+		return
+	end
+
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = humanoid
+	end
+
+	stopCurrentEmote()
+
+	for _, playingTrack in ipairs(animator:GetPlayingAnimationTracks()) do
+		if playingTrack.Priority == Enum.AnimationPriority.Core or playingTrack.Priority == Enum.AnimationPriority.Idle then
+			pcall(function()
+				playingTrack:AdjustWeight(0.01, 0.1)
+			end)
+		end
+	end
+
+	local animation = Instance.new("Animation")
+	animation.AnimationId = "rbxassetid://" .. tostring(resolvedAnimId)
+
+	local loadOk, track = pcall(function()
+		return animator:LoadAnimation(animation)
+	end)
+
+	if loadOk and track then
+		track.Priority = Enum.AnimationPriority.Action4
+		track:Play(0.1, 1, desiredSpeed)
+		currentTrack = track
+		currentTrackAssetId = emoteData.AssetId
+	else
+		warn("[Flow Emotes] Error al cargar animación:", resolvedAnimId)
+	end
+end
+
+-- Crea o destruye el botón flotante rectangular del emote
+local function destroyFloatingEmoteButton(assetId: number)
+	local existingBtn = floatingEmoteButtons[assetId]
+	if existingBtn then
+		floatingEmoteButtons[assetId] = nil
+		pcall(function()
+			existingBtn:Destroy()
+		end)
+	end
+end
+
+local function createFloatingEmoteButton(entry: EmoteCardEntry)
+	destroyFloatingEmoteButton(entry.assetId)
+
+	local slotIndex = nextFloatingIndex
+	nextFloatingIndex += 1
+
+	local floatBtn = Instance.new("ImageButton")
+	floatBtn.Name = "FloatingEmote_" .. tostring(entry.assetId)
+	floatBtn.Size = UDim2.fromOffset(76, 56)
+	local xOffset = 18 + ((slotIndex % 4) * 84)
+	local yOffset = 110 + (math.floor(slotIndex / 4) * 64)
+	floatBtn.Position = UDim2.fromOffset(xOffset, yOffset)
+	floatBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	floatBtn.BackgroundTransparency = 0.24
+	floatBtn.Image = "rbxthumb://type=Asset&id=" .. tostring(entry.assetId) .. "&w=150&h=150"
+	floatBtn.ScaleType = Enum.ScaleType.Fit
+	floatBtn.AutoButtonColor = true
+	floatBtn.Active = true
+	floatBtn.Draggable = true
+	floatBtn.ZIndex = 25
+	floatBtn.Parent = floatingEmotesGui
+	hookClickSound(floatBtn)
+
+	local floatCorner = Instance.new("UICorner")
+	floatCorner.CornerRadius = UDim.new(0, 10)
+	floatCorner.Parent = floatBtn
+
+	local floatStroke = Instance.new("UIStroke")
+	floatStroke.Thickness = 2
+	floatStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	floatStroke.Parent = floatBtn
+	attachLuxuryRainbowStroke(floatStroke, 48)
+
+	floatBtn.MouseButton1Click:Connect(function()
+		task.spawn(function()
+			tryPlayCatalogEmote(entry.data, entry)
+		end)
+	end)
+
+	floatingEmoteButtons[entry.assetId] = floatBtn
+end
+
+local function toggleFloatingEmote(targetEntry: EmoteCardEntry)
+	targetEntry.floatingActive = not targetEntry.floatingActive
+	targetEntry.setFloatingState(targetEntry.floatingActive)
+
+	if targetEntry.floatingActive then
+		createFloatingEmoteButton(targetEntry)
+	else
+		destroyFloatingEmoteButton(targetEntry.assetId)
+	end
+end
+
+detailUseButton.MouseButton1Click:Connect(function()
+	if not activeDetailEntry then
+		return
+	end
+	local targetEntry = activeDetailEntry
+	local targetData = targetEntry.data
+	task.spawn(function()
+		tryPlayCatalogEmote(targetData, targetEntry)
+	end)
+end)
+
+detailPinButton.MouseButton1Click:Connect(function()
+	if activeDetailEntry then
+		togglePinEntry(activeDetailEntry)
+	end
+end)
+
+detailFavButton.MouseButton1Click:Connect(function()
+	if activeDetailEntry then
+		toggleFavoriteEntry(activeDetailEntry)
+	end
+end)
+
+-- Verificar si el jugador ya posee el asset del emote
+local function playerOwnsEmote(assetId: number): boolean
+	local ok, owns = pcall(function()
+		return MarketplaceService:PlayerOwnsAssetAsync(player, assetId)
+	end)
+	return ok and owns == true
+end
+
+-- Obtener precio en Robux desde MarketplaceService
+local function getEmotePrice(assetId: number, fallbackPrice: number?): number
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfoAsync(assetId, Enum.InfoType.Asset)
+	end)
+	if ok and info and typeof(info.PriceInRobux) == "number" then
+		return info.PriceInRobux
+	end
+	return fallbackPrice or 0
+end
+
+-- Crear tarjeta visual de cada emote en negro translúcido
+local function createEmoteCard(emoteData: EmoteData)
+	local cardOrder = nextCardOrder
+	nextCardOrder += 1
+
+	local card = Instance.new("Frame")
+	card.Name = emoteData.Name
+	card.LayoutOrder = cardOrder
+	card.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	card.BackgroundTransparency = 0.34
+	card.BorderSizePixel = 0
+	card.Parent = scrollFrame
+
+	local cardCorner = Instance.new("UICorner")
+	cardCorner.CornerRadius = UDim.new(0, 10)
+	cardCorner.Parent = card
+
+	local cardStroke = Instance.new("UIStroke")
+	cardStroke.Color = Color3.fromRGB(68, 68, 82)
+	cardStroke.Thickness = 1
+	cardStroke.Parent = card
+
+	-- Miniatura tocable del emote
+	local thumb = Instance.new("ImageButton")
+	thumb.Name = "EmoteImageButton"
+	thumb.Size = UDim2.new(1, -12, 0, 86)
+	thumb.Position = UDim2.fromOffset(6, 6)
+	thumb.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	thumb.BackgroundTransparency = 0.35
+	thumb.Image = "rbxthumb://type=Asset&id=" .. tostring(emoteData.AssetId) .. "&w=150&h=150"
+	thumb.ScaleType = Enum.ScaleType.Fit
+	thumb.AutoButtonColor = true
+	thumb.Parent = card
+	hookClickSound(thumb)
+
+	local thumbCorner = Instance.new("UICorner")
+	thumbCorner.CornerRadius = UDim.new(0, 8)
+	thumbCorner.Parent = thumb
+
+	-- Cuadrito pequeño arriba a la izquierda con "R$" y precio
+	local priceBadge = Instance.new("Frame")
+	priceBadge.Name = "PriceBadge"
+	priceBadge.Size = UDim2.fromOffset(58, 20)
+	priceBadge.Position = UDim2.fromOffset(5, 5)
+	priceBadge.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	priceBadge.BackgroundTransparency = 0.3
+	priceBadge.Parent = thumb
+
+	local badgeCorner = Instance.new("UICorner")
+	badgeCorner.CornerRadius = UDim.new(0, 5)
+	badgeCorner.Parent = priceBadge
+
+	local badgeStroke = Instance.new("UIStroke")
+	badgeStroke.Color = Color3.fromRGB(95, 95, 110)
+	badgeStroke.Thickness = 1
+	badgeStroke.Parent = priceBadge
+
+	local priceText = Instance.new("TextLabel")
+	priceText.Size = UDim2.fromScale(1, 1)
+	priceText.BackgroundTransparency = 1
+	priceText.Text = "R$" .. tostring(emoteData.Price or 0)
+	priceText.TextColor3 = Color3.fromRGB(255, 255, 255)
+	priceText.TextSize = 11
+	priceText.Font = Enum.Font.GothamBold
+	priceText.Parent = priceBadge
+
+	-- Etiqueta rectangular roja arriba del emote cuando está anclado: "Anclado 📌"
+	local pinnedBadge = Instance.new("Frame")
+	pinnedBadge.Name = "PinnedBadge"
+	pinnedBadge.Size = UDim2.fromOffset(64, 20)
+	pinnedBadge.Position = UDim2.new(1, -69, 0, 5)
+	pinnedBadge.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+	pinnedBadge.BackgroundTransparency = 0.15
+	pinnedBadge.BorderSizePixel = 0
+	pinnedBadge.Visible = false
+	pinnedBadge.ZIndex = 3
+	pinnedBadge.Parent = thumb
+
+	local pinnedBadgeCorner = Instance.new("UICorner")
+	pinnedBadgeCorner.CornerRadius = UDim.new(0, 5)
+	pinnedBadgeCorner.Parent = pinnedBadge
+
+	local pinnedBadgeStroke = Instance.new("UIStroke")
+	pinnedBadgeStroke.Color = Color3.fromRGB(0, 0, 0)
+	pinnedBadgeStroke.Thickness = 1
+	pinnedBadgeStroke.Parent = pinnedBadge
+
+	local pinnedBadgeText = Instance.new("TextLabel")
+	pinnedBadgeText.Size = UDim2.fromScale(1, 1)
+	pinnedBadgeText.BackgroundTransparency = 1
+	pinnedBadgeText.Text = "Anclado 📌"
+	pinnedBadgeText.TextColor3 = Color3.fromRGB(255, 255, 255)
+	pinnedBadgeText.TextSize = 10
+	pinnedBadgeText.Font = Enum.Font.GothamBold
+	pinnedBadgeText.TextTruncate = Enum.TextTruncate.AtEnd
+	pinnedBadgeText.ZIndex = 4
+	pinnedBadgeText.Parent = pinnedBadge
+
+	local pinnedTextStroke = Instance.new("UIStroke")
+	pinnedTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	pinnedTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	pinnedTextStroke.Thickness = 1.5
+	pinnedTextStroke.Parent = pinnedBadgeText
+
+	-- Nombre del emote
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Size = UDim2.new(1, -12, 0, 20)
+	nameLabel.Position = UDim2.fromOffset(6, 95)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Text = emoteData.Name
+	nameLabel.TextColor3 = Color3.fromRGB(240, 240, 248)
+	nameLabel.TextSize = 12
+	nameLabel.Font = Enum.Font.GothamSemibold
+	nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLabel.Parent = card
+
+	-- Etiqueta "Ya obtenido" en letras verdes y bordes negros si ya lo tienes
+	local ownedLabel = Instance.new("TextLabel")
+	ownedLabel.Name = "OwnedLabel"
+	ownedLabel.Size = UDim2.new(1, -12, 0, 16)
+	ownedLabel.Position = UDim2.fromOffset(6, 117)
+	ownedLabel.BackgroundTransparency = 1
+	ownedLabel.Text = ""
+	ownedLabel.TextColor3 = Color3.fromRGB(45, 225, 95)
+	ownedLabel.TextSize = 11
+	ownedLabel.Font = Enum.Font.GothamBold
+	ownedLabel.Visible = false
+	ownedLabel.Parent = card
+
+	local ownedStroke = Instance.new("UIStroke")
+	ownedStroke.Color = Color3.fromRGB(0, 0, 0)
+	ownedStroke.Thickness = 1.5
+	ownedStroke.Parent = ownedLabel
+
+	-- Fila superior de botones: [Usar] [Anclar 📌 / Dejar de anclar 📌] [⭐️]
+	local useButton = Instance.new("TextButton")
+	useButton.Name = "UseButton"
+	useButton.Size = UDim2.new(0.26, -4, 0, 28)
+	useButton.Position = UDim2.fromOffset(6, 150)
+	useButton.BackgroundColor3 = Color3.fromRGB(68, 82, 215)
+	useButton.BackgroundTransparency = 0.2
+	useButton.Text = "Usar"
+	useButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	useButton.TextSize = 11
+	useButton.Font = Enum.Font.GothamBold
+	useButton.Parent = card
+	hookClickSound(useButton)
+
+	local useCorner = Instance.new("UICorner")
+	useCorner.CornerRadius = UDim.new(0, 7)
+	useCorner.Parent = useButton
+
+	local pinButton = Instance.new("TextButton")
+	pinButton.Name = "PinButton"
+	pinButton.Size = UDim2.new(0.54, -4, 0, 28)
+	pinButton.Position = UDim2.new(0.26, 0, 0, 150)
+	pinButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+	pinButton.BackgroundTransparency = 0.2
+	pinButton.Text = "Anclar 📌"
+	pinButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	pinButton.TextSize = 9
+	pinButton.Font = Enum.Font.GothamBold
+	pinButton.TextTruncate = Enum.TextTruncate.AtEnd
+	pinButton.Parent = card
+	hookClickSound(pinButton)
+
+	local pinCorner = Instance.new("UICorner")
+	pinCorner.CornerRadius = UDim.new(0, 7)
+	pinCorner.Parent = pinButton
+
+	local pinTextStroke = Instance.new("UIStroke")
+	pinTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	pinTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	pinTextStroke.Thickness = 1.5
+	pinTextStroke.Parent = pinButton
+
+	local favButton = Instance.new("TextButton")
+	favButton.Name = "FavoriteButton"
+	favButton.Size = UDim2.new(0.20, -4, 0, 28)
+	favButton.Position = UDim2.new(0.80, 0, 0, 150)
+	favButton.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+	favButton.BackgroundTransparency = 0.25
+	favButton.Text = "⭐️"
+	favButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	favButton.TextSize = 12
+	favButton.Font = Enum.Font.GothamBold
+	favButton.Parent = card
+	hookClickSound(favButton)
+
+	local favCorner = Instance.new("UICorner")
+	favCorner.CornerRadius = UDim.new(0, 7)
+	favCorner.Parent = favButton
+
+	local favTextStroke = Instance.new("UIStroke")
+	favTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	favTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	favTextStroke.Thickness = 1.2
+	favTextStroke.Parent = favButton
+
+	-- Botón "Botón Flotante" / "Desactivar Botón Flotante" arcoíris con texto blanco y borde negro
+	local floatingToggleButton = Instance.new("TextButton")
+	floatingToggleButton.Name = "FloatingEmoteToggleButton"
+	floatingToggleButton.Size = UDim2.new(1, -12, 0, 28)
+	floatingToggleButton.Position = UDim2.fromOffset(6, 184)
+	floatingToggleButton.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	floatingToggleButton.BackgroundTransparency = 0.08
+	floatingToggleButton.Text = "Botón Flotante"
+	floatingToggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	floatingToggleButton.TextSize = 10
+	floatingToggleButton.Font = Enum.Font.GothamBold
+	floatingToggleButton.TextTruncate = Enum.TextTruncate.AtEnd
+	floatingToggleButton.Parent = card
+	hookClickSound(floatingToggleButton)
+
+	local floatToggleCorner = Instance.new("UICorner")
+	floatToggleCorner.CornerRadius = UDim.new(0, 7)
+	floatToggleCorner.Parent = floatingToggleButton
+
+	attachLuxuryRainbowGradient(floatingToggleButton, 52, false)
+
+	local floatToggleBorderStroke = Instance.new("UIStroke")
+	floatToggleBorderStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	floatToggleBorderStroke.Color = Color3.fromRGB(0, 0, 0)
+	floatToggleBorderStroke.Thickness = 1.4
+	floatToggleBorderStroke.Parent = floatingToggleButton
+
+	local floatToggleTextStroke = Instance.new("UIStroke")
+	floatToggleTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	floatToggleTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	floatToggleTextStroke.Thickness = 1.6
+	floatToggleTextStroke.Parent = floatingToggleButton
+
+	local function applyPinVisual(isPinned: boolean)
+		pinnedBadge.Visible = isPinned
+		if isPinned then
+			pinButton.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+			pinButton.BackgroundTransparency = 0.22
+			pinButton.Text = "Dejar de anclar 📌"
+			cardStroke.Color = Color3.fromRGB(215, 38, 48)
+		else
+			pinButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+			pinButton.BackgroundTransparency = 0.2
+			pinButton.Text = "Anclar 📌"
+			cardStroke.Color = Color3.fromRGB(68, 68, 82)
+		end
+	end
+
+	local function applyFavoriteVisual(isFavorite: boolean)
+		if isFavorite then
+			favButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+			favButton.BackgroundTransparency = 0.18
+		else
+			favButton.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+			favButton.BackgroundTransparency = 0.25
+		end
+	end
+
+	local function applyFloatingVisual(isFloating: boolean)
+		if isFloating then
+			floatingToggleButton.Text = "Desactivar Botón Flotante"
+		else
+			floatingToggleButton.Text = "Botón Flotante"
+		end
+	end
+
+	local entry: EmoteCardEntry = {
+		frame = card,
+		data = emoteData,
+		name = string.lower(emoteData.Name),
+		assetId = emoteData.AssetId,
+		originalOrder = cardOrder,
+		pinned = false,
+		favorite = false,
+		floatingActive = false,
+		customSpeed = DEFAULT_EMOTE_SPEED,
+		setPinnedState = applyPinVisual,
+		setFavoriteState = applyFavoriteVisual,
+		setFloatingState = applyFloatingVisual,
+	}
+
+	thumb.MouseButton1Click:Connect(function()
+		openEmoteDetail(entry)
+	end)
+
+	useButton.MouseButton1Click:Connect(function()
+		task.spawn(function()
+			tryPlayCatalogEmote(emoteData, entry)
+		end)
+	end)
+
+	pinButton.MouseButton1Click:Connect(function()
+		togglePinEntry(entry)
+	end)
+
+	favButton.MouseButton1Click:Connect(function()
+		toggleFavoriteEntry(entry)
+	end)
+
+	floatingToggleButton.MouseButton1Click:Connect(function()
+		toggleFloatingEmote(entry)
+	end)
+
+	table.insert(emoteCards, entry)
+
+	-- Solo se ancla si fue explícitamente guardado por el usuario
+	if savedPinnedSet[emoteData.AssetId] == true and #pinnedOrderList < MAX_PINNED_EMOTES then
+		entry.pinned = true
+		entry.setPinnedState(true)
+		table.insert(pinnedOrderList, entry)
+		refreshLayoutOrders()
+	end
+
+	-- Solo se marca favorito si fue explícitamente guardado por el usuario
+	if savedFavoriteSet[emoteData.AssetId] == true then
+		entry.favorite = true
+		entry.setFavoriteState(true)
+	end
+
+	refreshVisibleEmotes()
+
+	-- Consultar propiedad y precio de forma asíncrona para no congelar la interfaz
+	task.spawn(function()
+		local price = getEmotePrice(emoteData.AssetId, emoteData.Price)
+		if priceText and priceText.Parent then
+			priceText.Text = "R$" .. tostring(price)
+		end
+
+		if playerOwnsEmote(emoteData.AssetId) and ownedLabel and ownedLabel.Parent then
+			ownedLabel.Text = "Ya obtenido"
+			ownedLabel.Visible = true
+		end
+	end)
+end
+
+-- Filtrar emotes escribiendo en el TextBox "Search"
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	refreshVisibleEmotes()
+end)
+
+local function startFlowEmotesMenu()
+	if flowEmotesInitialized then
+		screenGui.Enabled = true
+		return
+	end
+	flowEmotesInitialized = true
+	screenGui.Enabled = true
+
+	-- Cargar emotes desde el catálogo de Roblox
+	task.spawn(function()
+		local params = CatalogSearchParams.new()
+		params.AssetTypes = { Enum.AvatarAssetType.EmoteAnimation }
+		params.SalesTypeFilter = Enum.SalesTypeFilter.All
+
+		local loadedCount = 0
+		local ok, pages = pcall(function()
+			return AvatarEditorService:SearchCatalogAsync(params)
+		end)
+
+		if ok and pages then
+			while true do
+				local currentPage = pages:GetCurrentPage()
+				for _, item in ipairs(currentPage) do
+					local assetId = tonumber(item.Id)
+					if assetId then
+						createEmoteCard({
+							Name = item.Name or ("Emote " .. tostring(assetId)),
+							AssetId = assetId,
+							AnimationId = EmoteAnimationOverrides[assetId] or assetId,
+							Price = item.Price or 0,
+						})
+						loadedCount += 1
+					end
+				end
+
+				if pages.IsFinished then
+					break
+				end
+				pages:AdvanceToNextPageAsync()
+			end
+		end
+
+		if loadedCount == 0 then
+			for _, fallback in ipairs(FallbackEmotes) do
+				createEmoteCard(fallback)
+			end
+		end
+	end)
+end
+
+-- =========================================================================
+-- PANTALLA GRIS DE TRANSICIÓN (12s, música 0s-12s con fade-out 10s-12s,
+-- escritura lenta "FLOW EMOTES HUB" y lluvia encadenada de grupos de 4 emojis)
+-- =========================================================================
+local function playIntroGrayScreenThenOpenMenu()
+	if isTransitionRunning then
+		return
+	end
+	isTransitionRunning = true
+
+	local introGui = Instance.new("ScreenGui")
+	introGui.Name = "FlowEmotes_IntroTransition"
+	introGui.ResetOnSpawn = false
+	introGui.IgnoreGuiInset = true
+	introGui.DisplayOrder = 200
+	introGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	introGui.Parent = playerGui
+
+	-- Cobertura gris completa con margen extra arriba/abajo/izquierda/derecha
+	local grayScreen = Instance.new("Frame")
+	grayScreen.Name = "FullGrayBackdrop"
+	grayScreen.Size = UDim2.new(1, 140, 1, 140)
+	grayScreen.Position = UDim2.fromOffset(-70, -70)
+	grayScreen.BackgroundColor3 = Color3.fromRGB(92, 92, 98)
+	grayScreen.BackgroundTransparency = 0
+	grayScreen.BorderSizePixel = 0
+	grayScreen.ZIndex = 60
+	grayScreen.Parent = introGui
+
+	-- Contenedor de emojis cayendo infinitamente
+	local rainLayer = Instance.new("Frame")
+	rainLayer.Name = "FallingEmojisLayer"
+	rainLayer.Size = UDim2.fromScale(1, 1)
+	rainLayer.BackgroundTransparency = 1
+	rainLayer.BorderSizePixel = 0
+	rainLayer.ClipsDescendants = true
+	rainLayer.ZIndex = 61
+	rainLayer.Parent = grayScreen
+
+	-- Texto escrito letra por letra lentamente como si se tecleara
+	local typeLabel = Instance.new("TextLabel")
+	typeLabel.Name = "TypewriterTitle"
+	typeLabel.Size = UDim2.new(0.9, 0, 0, 68)
+	typeLabel.Position = UDim2.new(0.05, 0, 0.5, -34)
+	typeLabel.BackgroundTransparency = 1
+	typeLabel.Text = ""
+	typeLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	typeLabel.TextScaled = true
+	typeLabel.Font = Enum.Font.GothamBlack
+	typeLabel.ZIndex = 65
+	typeLabel.Parent = grayScreen
+
+	local textConstraint = Instance.new("UITextSizeConstraint")
+	textConstraint.MinTextSize = 22
+	textConstraint.MaxTextSize = 54
+	textConstraint.Parent = typeLabel
+
+	local textStroke = Instance.new("UIStroke")
+	textStroke.Color = Color3.fromRGB(25, 25, 30)
+	textStroke.Thickness = 2.5
+	textStroke.Parent = typeLabel
+
+	-- Iniciar música desde el segundo 0
+	pcall(function()
+		transitionMusic:Stop()
+		transitionMusic.Volume = TRANSITION_BASE_VOLUME
+		transitionMusic.TimePosition = 0
+		transitionMusic:Play()
+	end)
+
+	-- Hilo de escritura letra por letra lentamente
+	task.spawn(function()
+		local chars = {}
+		for _, codepoint in utf8.codes(INTRO_TYPEWRITER_TEXT) do
+			table.insert(chars, utf8.char(codepoint))
+		end
+
+		local currentBuilt = ""
+		for i = 1, #chars do
+			if not isTransitionRunning then
+				return
+			end
+			currentBuilt ..= chars[i]
+			typeLabel.Text = currentBuilt
+			task.wait(INTRO_LETTER_DELAY)
+		end
+	end)
+
+	-- Lista de grupos de 4 emojis cayendo
+	type FallingGroup = {
+		frame: Frame,
+		yOffset: number,
+		speed: number,
+	}
+	local activeGroups: { FallingGroup } = {}
+	local groupHeight = 58
+	local startSpawnY = 55
+	local chainTriggerTravel = groupHeight + 18
+
+	local function spawnFourEmojiGroup(startY: number?): FallingGroup
+		local layerSize = rainLayer.AbsoluteSize
+		local viewWidth = math.max(360, layerSize.X)
+		local groupWidth = math.min(340, viewWidth - 40)
+		local slotWidth = groupWidth / 4
+		local minX = 70 + 16
+		local maxX = math.max(minX + 10, (layerSize.X - 70) - groupWidth - 16)
+		local chosenX = math.random(math.floor(minX), math.floor(maxX))
+		local chosenY = startY or startSpawnY
+
+		local groupFrame = Instance.new("Frame")
+		groupFrame.Name = "EmojiGroupOf4"
+		groupFrame.Size = UDim2.fromOffset(groupWidth, groupHeight)
+		groupFrame.Position = UDim2.fromOffset(chosenX, chosenY)
+		groupFrame.BackgroundTransparency = 1
+		groupFrame.ZIndex = 62
+		groupFrame.Parent = rainLayer
+
+		for idx = 1, 4 do
+			local emojiLabel = Instance.new("TextLabel")
+			emojiLabel.Name = "Emoji_" .. tostring(idx)
+			emojiLabel.Size = UDim2.fromOffset(slotWidth, groupHeight)
+			emojiLabel.Position = UDim2.fromOffset((idx - 1) * slotWidth, 0)
+			emojiLabel.BackgroundTransparency = 1
+			emojiLabel.Text = FALLING_EMOJIS[idx]
+			emojiLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+			emojiLabel.TextSize = 44
+			emojiLabel.Font = Enum.Font.GothamBold
+			emojiLabel.ZIndex = 62
+			emojiLabel.Parent = groupFrame
+		end
+
+		local created: FallingGroup = {
+			frame = groupFrame,
+			yOffset = chosenY,
+			speed = math.random(88, 102),
+		}
+		table.insert(activeGroups, created)
+		return created
+	end
+
+	local latestGroup: FallingGroup? = spawnFourEmojiGroup(startSpawnY)
+
+	local elapsed = 0
+	local finished = false
+
+	local stepConn: RBXScriptConnection? = nil
+	stepConn = RunService.RenderStepped:Connect(function(dt: number)
+		if finished then
+			return
+		end
+
+		elapsed += dt
+
+		if elapsed < FADE_START_SECOND then
+			transitionMusic.Volume = TRANSITION_BASE_VOLUME
+		elseif elapsed < TRANSITION_DURATION then
+			local fadeProgress = math.clamp((elapsed - FADE_START_SECOND) / (TRANSITION_DURATION - FADE_START_SECOND), 0, 1)
+			transitionMusic.Volume = math.max(0, TRANSITION_BASE_VOLUME * (1 - fadeProgress))
+		else
+			transitionMusic.Volume = 0
+		end
+
+		local maxBottom = rainLayer.AbsoluteSize.Y + groupHeight + 20
+		for i = #activeGroups, 1, -1 do
+			local grp = activeGroups[i]
+			grp.yOffset += grp.speed * dt
+			grp.frame.Position = UDim2.fromOffset(grp.frame.Position.X.Offset, grp.yOffset)
+
+			if grp.yOffset > maxBottom then
+				if latestGroup == grp then
+					latestGroup = nil
+				end
+				grp.frame:Destroy()
+				table.remove(activeGroups, i)
+			end
+		end
+
+		if not latestGroup or latestGroup.yOffset >= (startSpawnY + chainTriggerTravel) then
+			latestGroup = spawnFourEmojiGroup(startSpawnY)
+		end
+
+		if elapsed >= TRANSITION_DURATION then
+			finished = true
+			if stepConn then
+				stepConn:Disconnect()
+				stepConn = nil
+			end
+
+			pcall(function()
+				transitionMusic.Volume = 0
+				transitionMusic:Stop()
+			end)
+
+			for _, grp in ipairs(activeGroups) do
+				pcall(function()
+					grp.frame:Destroy()
+				end)
+			end
+			table.clear(activeGroups)
+			latestGroup = nil
+
+			introGui:Destroy()
+			isTransitionRunning = false
+			startFlowEmotesMenu()
+		end
+	end)
+end
+
+-- =========================================================================
+-- CUADRO FIJO DE CRÉDITOS EN EL CENTRO (No se puede arrastrar ni deslizar)
+-- =========================================================================
+local CREDITS_WIDTH = 356
+local CREDITS_HEIGHT = 314
+
+local creditsScreenGui = Instance.new("ScreenGui")
+creditsScreenGui.Name = "FlowEmotes_CreditsOverlay"
+creditsScreenGui.ResetOnSpawn = false
+creditsScreenGui.IgnoreGuiInset = true
+creditsScreenGui.DisplayOrder = 150
+creditsScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+creditsScreenGui.Parent = playerGui
+
+local creditsModal = Instance.new("Frame")
+creditsModal.Name = "CreditsFloatingBox"
+creditsModal.Size = UDim2.fromOffset(CREDITS_WIDTH, CREDITS_HEIGHT)
+creditsModal.AnchorPoint = Vector2.new(0.5, 0.5)
+creditsModal.Position = UDim2.fromScale(0.5, 0.5)
+creditsModal.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+creditsModal.BackgroundTransparency = 0.24
+creditsModal.BorderSizePixel = 0
+creditsModal.Active = false
+creditsModal.Draggable = false
+creditsModal.ZIndex = 40
+creditsModal.Parent = creditsScreenGui
+
+local creditsCorner = Instance.new("UICorner")
+creditsCorner.CornerRadius = UDim.new(0, 12)
+creditsCorner.Parent = creditsModal
+
+local creditsStroke = Instance.new("UIStroke")
+creditsStroke.Thickness = 2.2
+creditsStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+creditsStroke.Parent = creditsModal
+attachLuxuryRainbowStroke(creditsStroke, 45)
+
+local creditsTitle = Instance.new("TextLabel")
+creditsTitle.Name = "CreditsTitle"
+creditsTitle.Size = UDim2.new(1, -24, 0, 28)
+creditsTitle.Position = UDim2.fromOffset(12, 10)
+creditsTitle.BackgroundTransparency = 1
+creditsTitle.Text = "Créditos:"
+creditsTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+creditsTitle.TextSize = 18
+creditsTitle.Font = Enum.Font.GothamBold
+creditsTitle.TextXAlignment = Enum.TextXAlignment.Left
+creditsTitle.ZIndex = 41
+creditsTitle.Parent = creditsModal
+
+local creditsListHolder = Instance.new("Frame")
+creditsListHolder.Name = "CreditsListHolder"
+creditsListHolder.Size = UDim2.new(1, -24, 0, 206)
+creditsListHolder.Position = UDim2.fromOffset(12, 44)
+creditsListHolder.BackgroundTransparency = 1
+creditsListHolder.ZIndex = 41
+creditsListHolder.Parent = creditsModal
+
+local creditsListLayout = Instance.new("UIListLayout")
+creditsListLayout.Padding = UDim.new(0, 8)
+creditsListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+creditsListLayout.Parent = creditsListHolder
+
+local creditUserLabels: { [number]: { DisplayLabel: TextLabel, UsernameLabel: TextLabel, AvatarImage: ImageLabel } } = {}
+
+for index, item in ipairs(CREDIT_ENTRIES) do
+	local row = Instance.new("Frame")
+	row.Name = "CreditRow_" .. tostring(item.UserId)
+	row.LayoutOrder = index
+	row.Size = UDim2.new(1, 0, 0, 62)
+	row.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	row.BackgroundTransparency = 0.36
+	row.BorderSizePixel = 0
+	row.ZIndex = 41
+	row.Parent = creditsListHolder
+
+	local rowCorner = Instance.new("UICorner")
+	rowCorner.CornerRadius = UDim.new(0, 9)
+	rowCorner.Parent = row
+
+	local rowStroke = Instance.new("UIStroke")
+	rowStroke.Color = Color3.fromRGB(70, 70, 86)
+	rowStroke.Thickness = 1
+	rowStroke.Parent = row
+
+	local avatar = Instance.new("ImageLabel")
+	avatar.Name = "Avatar"
+	avatar.Size = UDim2.fromOffset(44, 44)
+	avatar.Position = UDim2.fromOffset(9, 9)
+	avatar.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	avatar.BackgroundTransparency = 0.3
+	avatar.Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(item.UserId) .. "&w=150&h=150"
+	avatar.ScaleType = Enum.ScaleType.Crop
+	avatar.ZIndex = 42
+	avatar.Parent = row
+
+	local avatarCorner = Instance.new("UICorner")
+	avatarCorner.CornerRadius = UDim.new(1, 0)
+	avatarCorner.Parent = avatar
+
+	local avatarStroke = Instance.new("UIStroke")
+	avatarStroke.Color = Color3.fromRGB(120, 120, 140)
+	avatarStroke.Thickness = 1.2
+	avatarStroke.Parent = avatar
+
+	local roleBadge = Instance.new("TextLabel")
+	roleBadge.Name = "RoleTag"
+	roleBadge.Size = UDim2.fromOffset(118, 22)
+	roleBadge.Position = UDim2.new(1, -126, 0.5, -11)
+	roleBadge.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+	roleBadge.BackgroundTransparency = 0.2
+	roleBadge.Text = item.RoleText
+	roleBadge.TextColor3 = Color3.fromRGB(230, 230, 238)
+	roleBadge.TextSize = 11
+	roleBadge.Font = Enum.Font.GothamBold
+	roleBadge.TextTruncate = Enum.TextTruncate.AtEnd
+	roleBadge.ZIndex = 42
+	roleBadge.Parent = row
+
+	local roleTextStroke = Instance.new("UIStroke")
+	roleTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	roleTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	roleTextStroke.Thickness = 1.2
+	roleTextStroke.Parent = roleBadge
+
+	local roleCorner = Instance.new("UICorner")
+	roleCorner.CornerRadius = UDim.new(0, 6)
+	roleCorner.Parent = roleBadge
+
+	local roleStroke = Instance.new("UIStroke")
+	roleStroke.Color = Color3.fromRGB(90, 90, 108)
+	roleStroke.Thickness = 1.1
+	roleStroke.Parent = roleBadge
+
+	if item.RainbowRole then
+		attachLuxuryRainbowGradient(roleBadge, 50, true)
+		attachLuxuryRainbowStroke(roleStroke, 50, true)
+	end
+
+	local displayNameLbl = Instance.new("TextLabel")
+	displayNameLbl.Name = "DisplayName"
+	displayNameLbl.Size = UDim2.new(1, -190, 0, 20)
+	displayNameLbl.Position = UDim2.fromOffset(60, 10)
+	displayNameLbl.BackgroundTransparency = 1
+	displayNameLbl.Text = "Cargando..."
+	displayNameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+	displayNameLbl.TextSize = 13
+	displayNameLbl.Font = Enum.Font.GothamBold
+	displayNameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	displayNameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	displayNameLbl.ZIndex = 42
+	displayNameLbl.Parent = row
+
+	local usernameLbl = Instance.new("TextLabel")
+	usernameLbl.Name = "Username"
+	usernameLbl.Size = UDim2.new(1, -190, 0, 17)
+	usernameLbl.Position = UDim2.fromOffset(60, 31)
+	usernameLbl.BackgroundTransparency = 1
+	usernameLbl.Text = "@..."
+	usernameLbl.TextColor3 = Color3.fromRGB(170, 170, 185)
+	usernameLbl.TextSize = 11
+	usernameLbl.Font = Enum.Font.Gotham
+	usernameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	usernameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	usernameLbl.ZIndex = 42
+	usernameLbl.Parent = row
+
+	creditUserLabels[item.UserId] = {
+		DisplayLabel = displayNameLbl,
+		UsernameLabel = usernameLbl,
+		AvatarImage = avatar,
+	}
+end
+
+local startButton = Instance.new("TextButton")
+startButton.Name = "ComenzarButton"
+startButton.Size = UDim2.new(1, -24, 0, 36)
+startButton.Position = UDim2.fromOffset(12, 264)
+startButton.BackgroundColor3 = Color3.fromRGB(68, 82, 215)
+startButton.BackgroundTransparency = 0.15
+startButton.Text = "Comenzar"
+startButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+startButton.TextSize = 14
+startButton.Font = Enum.Font.GothamBold
+startButton.ZIndex = 42
+startButton.Parent = creditsModal
+hookClickSound(startButton)
+
+local startCorner = Instance.new("UICorner")
+startCorner.CornerRadius = UDim.new(0, 8)
+startCorner.Parent = startButton
+
+startButton.MouseButton1Click:Connect(function()
+	creditsScreenGui.Enabled = false
+	creditsScreenGui:Destroy()
+	playIntroGrayScreenThenOpenMenu()
+end)
+
+-- Consultar DisplayName y @Username de los 3 usuarios en segundo plano
+task.spawn(function()
+	local userIds = {}
+	for _, entry in ipairs(CREDIT_ENTRIES) do
+		table.insert(userIds, entry.UserId)
+	end
+
+	local ok, infos = pcall(function()
+		return UserService:GetUserInfosByUserIdsAsync(userIds)
+	end)
+
+	if ok and typeof(infos) == "table" then
+		for _, uInfo in ipairs(infos) do
+			local uid = tonumber(uInfo.Id)
+			local uiRefs = uid and creditUserLabels[uid]
+			if uiRefs then
+				local dName = (typeof(uInfo.DisplayName) == "string" and uInfo.DisplayName ~= "") and uInfo.DisplayName or tostring(uid)
+				local uName = (typeof(uInfo.Username) == "string" and uInfo.Username ~= "") and uInfo.Username or tostring(uid)
+				uiRefs.DisplayLabel.Text = dName
+				uiRefs.UsernameLabel.Text = "@" .. uName
+			end
+		end
+	end
+
+	for _, entry in ipairs(CREDIT_ENTRIES) do
+		local uiRefs = creditUserLabels[entry.UserId]
+		if uiRefs and uiRefs.DisplayLabel.Text == "Cargando..." then
+			uiRefs.DisplayLabel.Text = "Usuario " .. tostring(entry.UserId)
+			uiRefs.UsernameLabel.Text = "@id_" .. tostring(entry.UserId)
+		end
+	end
+end)
